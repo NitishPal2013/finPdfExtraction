@@ -474,14 +474,14 @@ async def run_extraction(
             if cons_cands:
                 l2_tasks.append(_finalize_one_metric(
                     metric=m, candidates=cons_cands, client=async_client, model=model,
-                    cache_name=None, semaphore=semaphore, emit=emit, target_scope="Consolidated",
-                    fallback_contents=None, system_instruction=system_instruction
+                    cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Consolidated",
+                    fallback_contents=content_to_cache, system_instruction=system_instruction
                 ))
             if std_cands:
                 l2_tasks.append(_finalize_one_metric(
                     metric=m, candidates=std_cands, client=async_client, model=model,
-                    cache_name=None, semaphore=semaphore, emit=emit, target_scope="Standalone",
-                    fallback_contents=None, system_instruction=system_instruction
+                    cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Standalone",
+                    fallback_contents=content_to_cache, system_instruction=system_instruction
                 ))
 
         l2_results = await asyncio.gather(*l2_tasks) if l2_tasks else []
