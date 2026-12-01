@@ -19,13 +19,13 @@ from typing import Any
 
 import openpyxl
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.decisions_l2 import DECISIONS_MODEL, run_decisions_layer2
-from POC3.excel_export import export_to_excel
-from POC3.metrics import METRIC_METADATA
+from POC3.core.decisions_l2 import DECISIONS_MODEL, run_decisions_layer2
+from POC3.export.excel_export import export_to_excel
+from POC3.core.metrics import METRIC_METADATA
 
 
 def _norm(v: Any) -> Any:

@@ -5,7 +5,7 @@ import fitz
 from pathlib import Path
 from typing import List
 
-from POC3.live_tracker import tracker
+from POC3.pipeline.live_tracker import tracker
 
 def compress_pdf(input_path: str | Path, output_path: str | Path) -> str:
     """

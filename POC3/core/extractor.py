@@ -27,21 +27,21 @@ from google.genai import errors as gerrors
 from google.genai import types
 from pydantic import ValidationError
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.gemini_client import make_async_client, make_sync_client
-from POC3.metrics import METRIC_METADATA, MetricDef
-from POC3.models import CandidateListResponse, FinalizedMetricPOC3, CandidateMetricPOC3
-from POC3.paths import DocPaths3, derive_paths
-from POC3.prompt import (
+from POC3.core.gemini_client import make_async_client, make_sync_client
+from POC3.core.metrics import METRIC_METADATA, MetricDef
+from POC3.core.models import CandidateListResponse, FinalizedMetricPOC3, CandidateMetricPOC3
+from POC3.pipeline.paths import DocPaths3, derive_paths
+from POC3.core.prompt import (
     build_candidate_extraction_prompt,
     build_finalization_prompt,
     build_system_instruction,
 )
-from POC3.preprocessor import preprocess_if_needed
-from POC3.live_tracker import tracker
+from POC3.pipeline.preprocessor import preprocess_if_needed
+from POC3.pipeline.live_tracker import tracker
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 BASE_DELAY = 2.0
@@ -433,7 +433,7 @@ async def run_extraction(
 
             # Optional Layer 0: Decisions API Presence Pre-Screening (runs once on chunk 0, reuses uploaded URI)
             if l0_prescreen and chunk_idx == 0:
-                from POC3.decisions_l0 import run_decisions_layer0
+                from POC3.core.decisions_l0 import run_decisions_layer0
 
                 tracker.update(doc.pdf_path, "L0_SCREENING", "Layer 0 Decisions API Pre-Screen")
                 emit("\n--- LAYER 0: DECISIONS API PRESENCE PRE-SCREENING ---")
@@ -501,7 +501,7 @@ async def run_extraction(
         std_coverage: dict[str, bool] = {}
 
         if l2_mode in ("decisions", "hybrid"):
-            from POC3.decisions_l2 import run_decisions_layer2
+            from POC3.core.decisions_l2 import run_decisions_layer2
 
             # Reuse already-uploaded Gemini Files API URI (avoids duplicate upload & base64 overhead)
             reusable_uri = (
@@ -803,7 +803,7 @@ async def run_extraction_company(
                 l0_threshold=l0_threshold,
             )
 
-            from POC3.excel_export import export_to_excel
+            from POC3.export.excel_export import export_to_excel
             export_to_excel(result, out_xlsx)
 
             with open(out_json, "w", encoding="utf-8") as f:
@@ -1136,7 +1136,7 @@ if __name__ == "__main__":
         out_json = pdf_p.parent / f"{pdf_p.stem}{suffix}.json"
 
         try:
-            from POC3.excel_export import export_to_excel
+            from POC3.export.excel_export import export_to_excel
             export_to_excel(result, out_xlsx)
             print(f"Excel saved to {out_xlsx}")
         except Exception as e:

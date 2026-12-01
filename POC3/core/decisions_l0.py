@@ -20,16 +20,16 @@ from typing import Callable
 
 import httpx
 
-from POC3.chunker import chunk_pdf, get_pdf_page_count
-from POC3.decisions_l2 import (
+from POC3.pipeline.chunker import chunk_pdf, get_pdf_page_count
+from POC3.core.decisions_l2 import (
     DECISIONS_INPUT_RATE_PER_1M,
     DECISIONS_MODEL,
     INR_PER_USD,
     _post_decisions_with_retry,
 )
-from POC3.gemini_client import _resolve_api_key
-from POC3.metrics import METRIC_METADATA, MetricDef
-from POC3.prompt import L0_ALWAYS_INCLUDE_METRICS, build_l0_presence_questions
+from POC3.core.gemini_client import _resolve_api_key
+from POC3.core.metrics import METRIC_METADATA, MetricDef
+from POC3.core.prompt import L0_ALWAYS_INCLUDE_METRICS, build_l0_presence_questions
 
 # Safe single-call page cap for gemini-decision-1 (~1,200-1,600 tokens/page + ~23K L0 questions)
 MAX_PAGES_L0_SINGLE_CALL = 130

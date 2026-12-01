@@ -30,7 +30,7 @@ def process_single_file(args_tuple):
     pdf_path, company_name, fy_year, workers_args = args_tuple
     cmd = [
         sys.executable,
-        str(Path(__file__).parent / "extractor.py"),
+        str(Path(__file__).resolve().parents[1] / "core" / "extractor.py"),
         "--pdf", str(pdf_path),
         "--company", company_name,
         "--year", fy_year,

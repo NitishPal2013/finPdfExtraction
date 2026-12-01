@@ -6,14 +6,14 @@ import sys
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.state_manager import PipelineStateDB
-from POC3.gemini_client import make_sync_client
-from POC3.extractor import run_extraction_from_uri, DEFAULT_MODEL
-from POC3.paths import derive_paths
+from POC3.pipeline.state_manager import PipelineStateDB
+from POC3.core.gemini_client import make_sync_client
+from POC3.core.extractor import run_extraction_from_uri, DEFAULT_MODEL
+from POC3.pipeline.paths import derive_paths
 
 # Target active buffer size for Google API Files
 MIN_ACTIVE_BUFFER = 2
@@ -119,7 +119,7 @@ async def extraction_worker(worker_id: int, db: PipelineStateDB, model: str, con
             )
             
             # Save results
-            from POC3.excel_export import export_to_excel
+            from POC3.export.excel_export import export_to_excel
             export_to_excel(result, out_xlsx)
             
             with open(out_json, "w", encoding="utf-8") as f:

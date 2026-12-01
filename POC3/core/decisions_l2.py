@@ -28,10 +28,10 @@ from typing import Any, Callable
 
 import httpx
 
-from POC3.chunker import chunk_pdf, get_pdf_page_count
-from POC3.gemini_client import _resolve_api_key
-from POC3.metrics import METRIC_METADATA
-from POC3.models import FinalizedMetricPOC3
+from POC3.pipeline.chunker import chunk_pdf, get_pdf_page_count
+from POC3.core.gemini_client import _resolve_api_key
+from POC3.core.metrics import METRIC_METADATA
+from POC3.core.models import FinalizedMetricPOC3
 
 DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DECISIONS_MODEL = "gemini-decision-1"

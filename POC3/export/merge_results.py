@@ -13,11 +13,11 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from pathlib import Path
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.metrics import METRIC_METADATA
+from POC3.core.metrics import METRIC_METADATA
 
 # Dynamically synced with POC3/metrics.py (all 37 canonical target metrics)
 ALL_METRICS = [m["name"] for m in METRIC_METADATA]

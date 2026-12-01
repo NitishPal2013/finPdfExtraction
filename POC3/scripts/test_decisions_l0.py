@@ -27,14 +27,14 @@ from typing import Any
 import httpx
 import openpyxl
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.chunker import get_pdf_page_count
-from POC3.decisions_l2 import DECISIONS_ENDPOINT, DECISIONS_MODEL, INR_PER_USD, MAX_PAGES_SINGLE_CALL
-from POC3.gemini_client import _resolve_api_key, make_sync_client
-from POC3.metrics import METRIC_METADATA
+from POC3.pipeline.chunker import get_pdf_page_count
+from POC3.core.decisions_l2 import DECISIONS_ENDPOINT, DECISIONS_MODEL, INR_PER_USD, MAX_PAGES_SINGLE_CALL
+from POC3.core.gemini_client import _resolve_api_key, make_sync_client
+from POC3.core.metrics import METRIC_METADATA
 
 
 def _norm(v: Any) -> Any:
