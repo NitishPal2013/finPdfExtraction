@@ -13,19 +13,14 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from pathlib import Path
 
-# All 37 target metrics in order
-ALL_METRICS = [
-    "Operating Income", "Adjusted Revenue", "Adjusted Earnings", "EBIT", "EBITDA",
-    "Adjusted EBIT", "Core Earnings", "Normalized Earnings", "Recurring Earnings",
-    "Adjusted EPS", "Normalized EPS", "GAAP One-Time Adjusted", "GAAP Adjusted",
-    "Free Cash Flow", "Funds from Operations (FFO)", "Distributable Cash Flow",
-    "Net Debt", "Cash Earnings", "Cash Loss", "Constant-Currency Revenues",
-    "Constant-Currency Revenue Growth", "Constant-Currency Operating Expenses",
-    "PPOP", "Pre-sales", "Bookings", "Collection Value", "Economic Value Added (EVA)",
-    "Credit Cost ex one-off", "Adjusted ROE", "Adjusted ROA", "Adjusted Book Value",
-    "Operating Margin", "Adjusted EBITDA Margin", "Adjusted EBIT Margin",
-    "Adjusted PBT Margin", "Adjusted Net Profit Margin", "Base Business Margin"
-]
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from POC3.metrics import METRIC_METADATA
+
+# Dynamically synced with POC3/metrics.py (all 37 canonical target metrics)
+ALL_METRICS = [m["name"] for m in METRIC_METADATA]
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Merge all extraction sheets into consolidated and standalone databases.")

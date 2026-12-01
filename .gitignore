@@ -34,7 +34,23 @@ wheels/
 *.swo
 *~
 
+# Local PDF corpora & Drive staging (kept locally, not tracked in git)
 pdfs/*
+pdfs_small/
+pdfs_medium/
+pdfs_large/
+drive-download-*/
+
+# Runtime state, chunks, and temporary benchmark outputs
+*.status
+live_state.json
+pipeline_state.json
+*.db
+*.db-wal
+*.db-shm
+.chunks/
+*_decisions_test.*
+*_hybrid_e2e.*
 
 # Local result dumps (POC1/POC2 ad-hoc JSON exports)
 observation_jsons/

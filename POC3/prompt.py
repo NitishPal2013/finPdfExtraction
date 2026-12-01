@@ -11,7 +11,43 @@ Layer 2 (LLM Finalization):
 from __future__ import annotations
 
 import json
-from POC3.metrics import MetricDef
+from POC3.metrics import METRIC_METADATA, MetricDef
+
+# Mandatory statutory CARO Clause (xvii) metrics always included in Layer 1
+# because "NOT_INCURRED" statements naturally score low on affirmative presence checks.
+L0_ALWAYS_INCLUDE_METRICS: frozenset[str] = frozenset({
+    "Cash Loss",
+    "Cash Loss Incurrence Status",
+})
+
+
+def build_l0_presence_questions(company_display: str, fy_year: str) -> dict[str, dict]:
+    """Build batched `noul` (Yes/No) presence questions for Layer 0 Decisions API pre-screening.
+
+    Skips `L0_ALWAYS_INCLUDE_METRICS` (which are unconditionally passed to Layer 1)
+    and embeds each metric's exact Layer 1 definition, accepted synonyms, and reject traps.
+    """
+    questions: dict[str, dict] = {}
+    for idx, m in enumerate(METRIC_METADATA):
+        if m["name"] in L0_ALWAYS_INCLUDE_METRICS:
+            continue
+        accept_str = ", ".join(m["accept"])
+        reject_str = ", ".join(m["reject"])
+        questions[f"m_{idx}"] = {
+            "type": "noul",
+            "instructions": (
+                f"Company: {company_display} | Target Period: {fy_year}. "
+                f"Scan the ENTIRE document across ALL sections and ALL media formats (audited tables, footnotes, "
+                f"MD&A, narrative paragraphs, charts, graphs, infographics, KPI boxes, Directors' Report, Auditor report, "
+                f"both Consolidated and Standalone). "
+                f"Does this document explicitly disclose ANY figure or status for the target metric **{m['name']}** for {fy_year}?\n"
+                f"DEFINITION: {m['definition']}\n"
+                f"ACCEPTED SYNONYMS / SEEK TERMS: {accept_str}\n"
+                f"EXCLUDE / DIFFERENTIATE FROM: {reject_str}\n"
+                f"Answer YES if any valid mention, synonym, or candidate for {m['name']} ({fy_year}) appears anywhere in the PDF."
+            ),
+        }
+    return questions
 
 
 COMPANY_PLACEHOLDER = "[INSERT_COMPANY_NAME]"

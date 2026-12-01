@@ -21,6 +21,8 @@ def parse_args():
     parser.add_argument("--model", default="gemini-3.1-flash-lite", help="Gemini model name")
     parser.add_argument("--l2-mode", choices=["flash", "decisions", "hybrid"], default="flash", help="Layer 2 verification backend (flash | decisions | hybrid)")
     parser.add_argument("--decisions-threshold", type=float, default=0.85, help="Confidence threshold for hybrid L2 escalation (default: 0.85)")
+    parser.add_argument("--l0-prescreen", action="store_true", help="Enable Layer 0 Decisions API presence pre-screening")
+    parser.add_argument("--l0-threshold", type=float, default=0.15, help="Layer 0 presence probability threshold (default: 0.15)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing output sheets")
     return parser.parse_args()
 
@@ -37,7 +39,10 @@ def process_single_file(args_tuple):
         "--out-suffix", workers_args.out_suffix,
         "--l2-mode", workers_args.l2_mode,
         "--decisions-threshold", str(workers_args.decisions_threshold),
+        "--l0-threshold", str(workers_args.l0_threshold),
     ]
+    if workers_args.l0_prescreen:
+        cmd.append("--l0-prescreen")
     if workers_args.force:
         cmd.append("--force")
 

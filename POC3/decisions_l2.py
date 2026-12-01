@@ -38,8 +38,9 @@ DECISIONS_MODEL = "gemini-decision-1"
 DECISIONS_INPUT_RATE_PER_1M = 0.10  # $0.10 / 1M input tokens; $0.00 output
 INR_PER_USD = 95.07
 
-# Safe headroom below gemini-decision-1 hard limits (262,144 tokens / 50 MB)
-MAX_PAGES_SINGLE_CALL = 380
+# Safe headroom below gemini-decision-1 hard limits (262,144 tokens / 50 MB).
+# Empirically, gemini-decision-1 tokenizes PDFs at ~1,200-1,600 tokens/page (text + image).
+MAX_PAGES_SINGLE_CALL = 130
 MAX_SIZE_MB_SINGLE_CALL = 45.0
 
 MAX_RETRIES = 4

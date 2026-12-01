@@ -371,6 +371,8 @@ async def run_extraction(
     cache_ttl_seconds: int = 7200,
     l2_mode: str = "flash",
     decisions_confidence_threshold: float = 0.85,
+    l0_prescreen: bool = False,
+    l0_threshold: float = 0.15,
     progress_callback: Callable[[str], None] | None = None,
 ) -> ExtractionResultPOC3:
     if l2_mode not in ("flash", "decisions", "hybrid"):
@@ -385,7 +387,7 @@ async def run_extraction(
     t_total = time.time()
 
     emit("=" * 70)
-    emit(f"POC3 (Two-Stage Candidate Harvesting & Finalization) — {model} | L2: {l2_mode}")
+    emit(f"POC3 (Two-Stage Candidate Harvesting & Finalization) — {model} | L0: {'decisions' if l0_prescreen else 'off'} | L2: {l2_mode}")
     emit(f"PDF:        {doc.pdf_path}")
     emit(f"Company:    {doc.company_display}   |   FY: {doc.fy_year}")
     emit(f"Metrics:    {len(METRIC_METADATA)}  |  Concurrency: {concurrency}")
@@ -404,6 +406,9 @@ async def run_extraction(
         
         uploaded_files = []
         caches = []
+        l0_res = None
+        all_l1_results: list[dict] = []
+        target_metrics_for_l1 = list(METRIC_METADATA)
 
         for chunk_idx, path_str in enumerate(actual_pdf_paths):
             actual_pdf_path = Path(path_str)
@@ -425,6 +430,23 @@ async def run_extraction(
                 uploaded_file = _wait_for_active(sync_client, uploaded_file)
                 emit(f"[upload] file ACTIVE in {time.time() - t_active:.1f}s")
                 content_to_cache = [uploaded_file]
+
+            # Optional Layer 0: Decisions API Presence Pre-Screening (runs once on chunk 0, reuses uploaded URI)
+            if l0_prescreen and chunk_idx == 0:
+                from POC3.decisions_l0 import run_decisions_layer0
+
+                tracker.update(doc.pdf_path, "L0_SCREENING", "Layer 0 Decisions API Pre-Screen")
+                emit("\n--- LAYER 0: DECISIONS API PRESENCE PRE-SCREENING ---")
+                l0_uri = getattr(uploaded_files[0], "uri", None) if len(uploaded_files) == 1 and len(actual_pdf_paths) == 1 else None
+                l0_res = await run_decisions_layer0(
+                    pdf_path=doc.pdf_path,
+                    company_display=doc.company_display,
+                    fy_year=doc.fy_year,
+                    file_uri=l0_uri,
+                    threshold=l0_threshold,
+                    emit=emit,
+                )
+                target_metrics_for_l1 = l0_res.shortlisted_metrics
 
             t_cache = time.time()
             emit(f"[cache] creating ttl={cache_ttl_seconds}s{chunk_label} …")
@@ -449,21 +471,23 @@ async def run_extraction(
                 else:
                     raise
 
-            # Layer 1: Candidate Harvesting for this chunk
-            tracker.update(doc.pdf_path, "HARVESTING", f"Layer 1 on Chunk {chunk_idx+1}/{len(actual_pdf_paths)} (37 metrics)")
-            emit(f"\n--- LAYER 1: EXHAUSTIVE CANDIDATE HARVESTING{chunk_label} ---")
+            # Layer 1: Candidate Harvesting for this chunk (only shortlisted metrics if L0 enabled)
+            tracker.update(doc.pdf_path, "HARVESTING", f"Layer 1 on Chunk {chunk_idx+1}/{len(actual_pdf_paths)} ({len(target_metrics_for_l1)} metrics)")
+            emit(f"\n--- LAYER 1: EXHAUSTIVE CANDIDATE HARVESTING{chunk_label} ({len(target_metrics_for_l1)}/{len(METRIC_METADATA)} metrics) ---")
             l1_tasks = [
                 _harvest_one_metric(
                     metric=m, client=async_client, model=model,
                     cache_name=cache_name, semaphore=semaphore, emit=emit,
                     fallback_contents=content_to_cache, system_instruction=system_instruction
                 )
-                for m in METRIC_METADATA
+                for m in target_metrics_for_l1
             ]
             l1_results = await asyncio.gather(*l1_tasks)
+            all_l1_results.extend(l1_results)
 
             for res in l1_results:
                 harvested_candidates[res["metric"]].extend(res.get("candidates", []))
+        l1_results = all_l1_results
 
         # Layer 2: Finalization & Precision Selection (Dual-Scope: Consolidated & Standalone)
         tracker.update(doc.pdf_path, "FINALIZING", f"Layer 2 Finalization ({l2_mode})")
@@ -665,12 +689,16 @@ async def run_extraction(
         cost_storage_usd = (base_tokens / 1_000_000) * 1.00 * storage_hours
 
         flash_cost_usd = ((uncached_in / 1_000_000) * 0.25) + ((total_cached / 1_000_000) * 0.025) + ((total_out / 1_000_000) * 1.50) + cost_storage_usd
-        decisions_cost_usd = decisions_res.cost_usd if decisions_res else 0.0
-        decisions_tokens_in = decisions_res.input_tokens if decisions_res else 0
+        l0_cost_usd = l0_res.cost_usd if l0_res else 0.0
+        l0_tokens_in = l0_res.input_tokens if l0_res else 0
+        decisions_cost_usd = (decisions_res.cost_usd if decisions_res else 0.0) + l0_cost_usd
+        decisions_tokens_in = (decisions_res.input_tokens if decisions_res else 0) + l0_tokens_in
         cost_usd = flash_cost_usd + decisions_cost_usd
         cost_inr = cost_usd * 95.07
 
         totals = {
+            "l0_prescreen": l0_prescreen,
+            "l0_shortlisted_metrics": len(target_metrics_for_l1),
             "l2_mode": l2_mode,
             "metrics_total": len(METRIC_METADATA),
             "metrics_found_cons": sum(1 for v in cons_coverage.values() if v),
@@ -733,6 +761,8 @@ async def run_extraction_company(
     out_suffix: str = "_POC3",
     l2_mode: str = "flash",
     decisions_confidence_threshold: float = 0.85,
+    l0_prescreen: bool = False,
+    l0_threshold: float = 0.15,
 ) -> list[dict]:
     """Run POC3 extraction over all annual report PDFs in a company directory."""
     company_dir = Path(company_dir).resolve()
@@ -769,6 +799,8 @@ async def run_extraction_company(
                 concurrency=concurrency,
                 l2_mode=l2_mode,
                 decisions_confidence_threshold=decisions_confidence_threshold,
+                l0_prescreen=l0_prescreen,
+                l0_threshold=l0_threshold,
             )
 
             from POC3.excel_export import export_to_excel
@@ -1064,6 +1096,8 @@ if __name__ == "__main__":
     parser.add_argument("--out-suffix", required=False, default="_POC3", help="Suffix for output files (default: _POC3)")
     parser.add_argument("--l2-mode", choices=["flash", "decisions", "hybrid"], default="flash", help="Layer 2 verification backend: flash (default), decisions (gemini-decision-1), or hybrid (decisions + low-confidence flash escalation)")
     parser.add_argument("--decisions-threshold", type=float, default=0.85, help="Confidence threshold for hybrid L2 escalation (default: 0.85)")
+    parser.add_argument("--l0-prescreen", action="store_true", help="Enable Layer 0 Decisions API presence pre-screening (prunes ~72%% of Layer 1 calls)")
+    parser.add_argument("--l0-threshold", type=float, default=0.15, help="Probability threshold for Layer 0 presence pre-screening (default: 0.15)")
     args = parser.parse_args()
 
     if args.company_dir:
@@ -1075,6 +1109,8 @@ if __name__ == "__main__":
             out_suffix=args.out_suffix,
             l2_mode=args.l2_mode,
             decisions_confidence_threshold=args.decisions_threshold,
+            l0_prescreen=args.l0_prescreen,
+            l0_threshold=args.l0_threshold,
         ))
     elif args.pdf:
         if not args.company or not args.year:
@@ -1091,6 +1127,8 @@ if __name__ == "__main__":
             concurrency=args.concurrency,
             l2_mode=args.l2_mode,
             decisions_confidence_threshold=args.decisions_threshold,
+            l0_prescreen=args.l0_prescreen,
+            l0_threshold=args.l0_threshold,
         ))
 
         suffix = args.out_suffix if args.out_suffix else "_POC3"
