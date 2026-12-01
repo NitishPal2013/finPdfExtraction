@@ -19,6 +19,8 @@ def parse_args():
     parser.add_argument("--concurrency", type=int, default=4, help="Semaphore limit inside extractor (default: 4)")
     parser.add_argument("--out-suffix", default="_POC3", help="Output file suffix (default: _POC3)")
     parser.add_argument("--model", default="gemini-3.1-flash-lite", help="Gemini model name")
+    parser.add_argument("--l2-mode", choices=["flash", "decisions", "hybrid"], default="flash", help="Layer 2 verification backend (flash | decisions | hybrid)")
+    parser.add_argument("--decisions-threshold", type=float, default=0.85, help="Confidence threshold for hybrid L2 escalation (default: 0.85)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing output sheets")
     return parser.parse_args()
 
@@ -32,7 +34,9 @@ def process_single_file(args_tuple):
         "--year", fy_year,
         "--model", workers_args.model,
         "--concurrency", str(workers_args.concurrency),
-        "--out-suffix", workers_args.out_suffix
+        "--out-suffix", workers_args.out_suffix,
+        "--l2-mode", workers_args.l2_mode,
+        "--decisions-threshold", str(workers_args.decisions_threshold),
     ]
     if workers_args.force:
         cmd.append("--force")

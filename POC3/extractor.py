@@ -369,8 +369,12 @@ async def run_extraction(
     model: str = DEFAULT_MODEL,
     concurrency: int = 4,
     cache_ttl_seconds: int = 7200,
+    l2_mode: str = "flash",
+    decisions_confidence_threshold: float = 0.85,
     progress_callback: Callable[[str], None] | None = None,
 ) -> ExtractionResultPOC3:
+    if l2_mode not in ("flash", "decisions", "hybrid"):
+        raise ValueError(f"Invalid l2_mode={l2_mode!r}; expected 'flash', 'decisions', or 'hybrid'.")
     emit: Callable[[str], None] = progress_callback or print
     async_client = make_async_client()
     sync_client = make_sync_client()
@@ -381,7 +385,7 @@ async def run_extraction(
     t_total = time.time()
 
     emit("=" * 70)
-    emit(f"POC3 (Two-Stage Candidate Harvesting & Finalization) — {model}")
+    emit(f"POC3 (Two-Stage Candidate Harvesting & Finalization) — {model} | L2: {l2_mode}")
     emit(f"PDF:        {doc.pdf_path}")
     emit(f"Company:    {doc.company_display}   |   FY: {doc.fy_year}")
     emit(f"Metrics:    {len(METRIC_METADATA)}  |  Concurrency: {concurrency}")
@@ -461,61 +465,114 @@ async def run_extraction(
             for res in l1_results:
                 harvested_candidates[res["metric"]].extend(res.get("candidates", []))
 
-        # Layer 2: LLM Finalization & Precision Selection (Dual-Scope: Consolidated & Standalone)
-        tracker.update(doc.pdf_path, "FINALIZING", "Layer 2 Finalization")
-        emit("\n--- LAYER 2: LLM FINALIZATION & PRECISION SELECTION (DUAL-SCOPE) ---")
-        l2_tasks = []
-        for m in METRIC_METADATA:
-            mname = m["name"]
-            cands = harvested_candidates.get(mname, [])
-            cons_cands = [c for c in cands if c.get("entity_context") in ("Consolidated", "Unclear")]
-            std_cands = [c for c in cands if c.get("entity_context") in ("Standalone", "Unclear")]
+        # Layer 2: Finalization & Precision Selection (Dual-Scope: Consolidated & Standalone)
+        tracker.update(doc.pdf_path, "FINALIZING", f"Layer 2 Finalization ({l2_mode})")
+        emit(f"\n--- LAYER 2: FINALIZATION & PRECISION SELECTION (DUAL-SCOPE | MODE: {l2_mode.upper()}) ---")
 
-            if cons_cands:
-                l2_tasks.append(_finalize_one_metric(
-                    metric=m, candidates=cons_cands, client=async_client, model=model,
-                    cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Consolidated",
-                    fallback_contents=content_to_cache, system_instruction=system_instruction
-                ))
-            if std_cands:
-                l2_tasks.append(_finalize_one_metric(
-                    metric=m, candidates=std_cands, client=async_client, model=model,
-                    cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Standalone",
-                    fallback_contents=content_to_cache, system_instruction=system_instruction
-                ))
-
-        l2_results = await asyncio.gather(*l2_tasks) if l2_tasks else []
-        l2_cons_map = {res["metric"]: res for res in l2_results if res.get("target_scope") == "Consolidated"}
-        l2_std_map = {res["metric"]: res for res in l2_results if res.get("target_scope") == "Standalone"}
-
+        l2_results: list[dict] = []
+        decisions_res = None
         finalized_cons: list[dict] = []
         finalized_std: list[dict] = []
         cons_coverage: dict[str, bool] = {}
         std_coverage: dict[str, bool] = {}
 
-        for m in METRIC_METADATA:
-            mname = m["name"]
-            # Consolidated slot
-            if mname in l2_cons_map:
-                f_cons = l2_cons_map[mname].get("finalized", {})
-            else:
-                f_cons = FinalizedMetricPOC3(
-                    metric_target=mname, final_value=None, winning_candidate=None,
-                    rejection_audit_log=["[LAYER 1]: 0 Consolidated candidate mentions found across entire document. Bypassed Layer 2 finalization."]
-                ).model_dump()
-            finalized_cons.append(f_cons)
-            cons_coverage[mname] = (f_cons.get("final_value") is not None)
+        if l2_mode in ("decisions", "hybrid"):
+            from POC3.decisions_l2 import run_decisions_layer2
 
-            # Standalone slot
-            if mname in l2_std_map:
-                f_std = l2_std_map[mname].get("finalized", {})
-            else:
-                f_std = FinalizedMetricPOC3(
-                    metric_target=mname, final_value=None, winning_candidate=None,
-                    rejection_audit_log=["[LAYER 1]: 0 Standalone candidate mentions found across entire document. Bypassed Layer 2 finalization."]
-                ).model_dump()
-            finalized_std.append(f_std)
-            std_coverage[mname] = (f_std.get("final_value") is not None)
+            # Reuse already-uploaded Gemini Files API URI (avoids duplicate upload & base64 overhead)
+            reusable_uri = (
+                getattr(uploaded_files[0], "uri", None)
+                if len(uploaded_files) == 1 and len(actual_pdf_paths) == 1
+                else None
+            )
+            decisions_res = await run_decisions_layer2(
+                pdf_path=doc.pdf_path,
+                harvested_candidates=harvested_candidates,
+                fy_year=doc.fy_year,
+                file_uri=reusable_uri,
+                confidence_threshold=decisions_confidence_threshold,
+                emit=emit,
+            )
+            finalized_cons = decisions_res.finalized_consolidated
+            finalized_std = decisions_res.finalized_standalone
+
+            # Hybrid mode: selectively escalate ONLY low-confidence slots to Flash-Lite L2
+            if l2_mode == "hybrid" and decisions_res.low_confidence_slots:
+                metric_by_name = {m["name"]: m for m in METRIC_METADATA}
+                esc_tasks = []
+                for mname, target_scope in decisions_res.low_confidence_slots:
+                    cands = harvested_candidates.get(mname, [])
+                    scoped_cands = [
+                        c for c in cands if c.get("entity_context") in (target_scope, "Unclear")
+                    ] or cands
+                    if scoped_cands and mname in metric_by_name:
+                        esc_tasks.append(_finalize_one_metric(
+                            metric=metric_by_name[mname],
+                            candidates=scoped_cands,
+                            client=async_client,
+                            model=model,
+                            cache_name=cache_name,
+                            semaphore=semaphore,
+                            emit=emit,
+                            target_scope=target_scope,
+                            fallback_contents=content_to_cache,
+                            system_instruction=system_instruction,
+                        ))
+                if esc_tasks:
+                    emit(f"[Hybrid-L2] Escalating {len(esc_tasks)} low-confidence slot(s) to Flash-Lite L2...")
+                    l2_results = await asyncio.gather(*esc_tasks)
+                    esc_cons = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Consolidated"}
+                    esc_std = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Standalone"}
+                    finalized_cons = [esc_cons.get(m["metric_target"], m) for m in finalized_cons]
+                    finalized_std = [esc_std.get(m["metric_target"], m) for m in finalized_std]
+        else:
+            l2_tasks = []
+            for m in METRIC_METADATA:
+                mname = m["name"]
+                cands = harvested_candidates.get(mname, [])
+                cons_cands = [c for c in cands if c.get("entity_context") in ("Consolidated", "Unclear")]
+                std_cands = [c for c in cands if c.get("entity_context") in ("Standalone", "Unclear")]
+
+                if cons_cands:
+                    l2_tasks.append(_finalize_one_metric(
+                        metric=m, candidates=cons_cands, client=async_client, model=model,
+                        cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Consolidated",
+                        fallback_contents=content_to_cache, system_instruction=system_instruction
+                    ))
+                if std_cands:
+                    l2_tasks.append(_finalize_one_metric(
+                        metric=m, candidates=std_cands, client=async_client, model=model,
+                        cache_name=cache_name, semaphore=semaphore, emit=emit, target_scope="Standalone",
+                        fallback_contents=content_to_cache, system_instruction=system_instruction
+                    ))
+
+            l2_results = await asyncio.gather(*l2_tasks) if l2_tasks else []
+            l2_cons_map = {res["metric"]: res for res in l2_results if res.get("target_scope") == "Consolidated"}
+            l2_std_map = {res["metric"]: res for res in l2_results if res.get("target_scope") == "Standalone"}
+
+            for m in METRIC_METADATA:
+                mname = m["name"]
+                # Consolidated slot
+                if mname in l2_cons_map:
+                    f_cons = l2_cons_map[mname].get("finalized", {})
+                else:
+                    f_cons = FinalizedMetricPOC3(
+                        metric_target=mname, final_value=None, winning_candidate=None,
+                        rejection_audit_log=["[LAYER 1]: 0 Consolidated candidate mentions found across entire document. Bypassed Layer 2 finalization."]
+                    ).model_dump()
+                finalized_cons.append(f_cons)
+                cons_coverage[mname] = (f_cons.get("final_value") is not None)
+
+                # Standalone slot
+                if mname in l2_std_map:
+                    f_std = l2_std_map[mname].get("finalized", {})
+                else:
+                    f_std = FinalizedMetricPOC3(
+                        metric_target=mname, final_value=None, winning_candidate=None,
+                        rejection_audit_log=["[LAYER 1]: 0 Standalone candidate mentions found across entire document. Bypassed Layer 2 finalization."]
+                    ).model_dump()
+                finalized_std.append(f_std)
+                std_coverage[mname] = (f_std.get("final_value") is not None)
 
         # ── Deterministic Post-Processing Firewalls & Guards ─────────────────────
         def _normalize_val(v):
@@ -596,14 +653,38 @@ async def run_extraction(
         total_out = sum(r.get("usage", {}).get("output_tokens", 0) for r in l1_results + l2_results)
         total_cached = sum(r.get("usage", {}).get("cached_tokens", 0) for r in l1_results + l2_results)
 
+        # Calculate exact true cost based on official gemini-3.1-flash-lite pricing (+ Decisions API if enabled)
+        elapsed_seconds = time.time() - t_total
+        uncached_in = max(0, total_in - total_cached)
+
+        # Calculate Context Caching Storage Cost ($1.00 / 1M tokens / hour)
+        # We assume the base token size of the PDF is roughly the size of a single L1 query's cached tokens.
+        # It's held in storage for exactly elapsed_seconds.
+        base_tokens = total_cached / len(l1_results + l2_results) if (l1_results + l2_results) else 0
+        storage_hours = elapsed_seconds / 3600.0
+        cost_storage_usd = (base_tokens / 1_000_000) * 1.00 * storage_hours
+
+        flash_cost_usd = ((uncached_in / 1_000_000) * 0.25) + ((total_cached / 1_000_000) * 0.025) + ((total_out / 1_000_000) * 1.50) + cost_storage_usd
+        decisions_cost_usd = decisions_res.cost_usd if decisions_res else 0.0
+        decisions_tokens_in = decisions_res.input_tokens if decisions_res else 0
+        cost_usd = flash_cost_usd + decisions_cost_usd
+        cost_inr = cost_usd * 95.07
+
         totals = {
+            "l2_mode": l2_mode,
             "metrics_total": len(METRIC_METADATA),
             "metrics_found_cons": sum(1 for v in cons_coverage.values() if v),
             "metrics_found_std": sum(1 for v in std_coverage.values() if v),
             "tokens_in": total_in,
             "tokens_out": total_out,
             "tokens_cached_hits": total_cached,
-            "elapsed_seconds": round(time.time() - t_total, 2),
+            "decisions_tokens_in": decisions_tokens_in,
+            "decisions_cost_usd": round(decisions_cost_usd, 5),
+            "decisions_cost_inr": round(decisions_cost_usd * 95.07, 2),
+            "l2_escalated_slots": len(l2_results) if l2_mode == "hybrid" else 0,
+            "total_cost_usd": round(cost_usd, 4),
+            "total_cost_inr": round(cost_inr, 2),
+            "elapsed_seconds": round(elapsed_seconds, 2),
         }
 
         emit("\n" + "=" * 70)
@@ -650,6 +731,8 @@ async def run_extraction_company(
     concurrency: int = 4,
     force: bool = False,
     out_suffix: str = "_POC3",
+    l2_mode: str = "flash",
+    decisions_confidence_threshold: float = 0.85,
 ) -> list[dict]:
     """Run POC3 extraction over all annual report PDFs in a company directory."""
     company_dir = Path(company_dir).resolve()
@@ -680,7 +763,13 @@ async def run_extraction_company(
         print(f"\n{'='*70}\n[{company_name}] Processing {pdf.name} (Model: {model})...\n{'='*70}")
         try:
             doc_paths = derive_paths(pdf, company_name=company_name)
-            result = await run_extraction(doc_paths, model=model, concurrency=concurrency)
+            result = await run_extraction(
+                doc_paths,
+                model=model,
+                concurrency=concurrency,
+                l2_mode=l2_mode,
+                decisions_confidence_threshold=decisions_confidence_threshold,
+            )
 
             from POC3.excel_export import export_to_excel
             export_to_excel(result, out_xlsx)
@@ -973,10 +1062,20 @@ if __name__ == "__main__":
     parser.add_argument("--concurrency", type=int, default=4, help="Semaphore concurrency limit")
     parser.add_argument("--force", action="store_true", help="Overwrite existing workbooks")
     parser.add_argument("--out-suffix", required=False, default="_POC3", help="Suffix for output files (default: _POC3)")
+    parser.add_argument("--l2-mode", choices=["flash", "decisions", "hybrid"], default="flash", help="Layer 2 verification backend: flash (default), decisions (gemini-decision-1), or hybrid (decisions + low-confidence flash escalation)")
+    parser.add_argument("--decisions-threshold", type=float, default=0.85, help="Confidence threshold for hybrid L2 escalation (default: 0.85)")
     args = parser.parse_args()
 
     if args.company_dir:
-        asyncio.run(run_extraction_company(args.company_dir, model=args.model, concurrency=args.concurrency, force=args.force, out_suffix=args.out_suffix))
+        asyncio.run(run_extraction_company(
+            args.company_dir,
+            model=args.model,
+            concurrency=args.concurrency,
+            force=args.force,
+            out_suffix=args.out_suffix,
+            l2_mode=args.l2_mode,
+            decisions_confidence_threshold=args.decisions_threshold,
+        ))
     elif args.pdf:
         if not args.company or not args.year:
             parser.error("--company and --year are required when using --pdf")
@@ -986,7 +1085,13 @@ if __name__ == "__main__":
             _sys.exit(1)
 
         doc_paths = derive_paths(pdf_p, company_name=args.company, fy_override=args.year)
-        result = asyncio.run(run_extraction(doc_paths, model=args.model, concurrency=args.concurrency))
+        result = asyncio.run(run_extraction(
+            doc_paths,
+            model=args.model,
+            concurrency=args.concurrency,
+            l2_mode=args.l2_mode,
+            decisions_confidence_threshold=args.decisions_threshold,
+        ))
 
         suffix = args.out_suffix if args.out_suffix else "_POC3"
         out_xlsx = pdf_p.parent / f"{pdf_p.stem}{suffix}.xlsx"
