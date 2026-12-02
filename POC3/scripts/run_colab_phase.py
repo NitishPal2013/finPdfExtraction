@@ -1,30 +1,32 @@
 #!/usr/bin/env python3
 """
-Colab & Drive-Friendly Phased Scale Runner for POC3 (Crash-Resumable JSON Ledger).
+Ultra-Simple, Crash-Resumable Phased Scale Runner for Google Colab & Drive (POC3).
 
-Designed to run directly from a single terminal command (or Google Colab cell)
-against a mounted Google Drive folder:
-  - Supports BOTH folder layouts automatically:
-      1) `<DATA_DIR>/<Company Name>/<YearFolder>/<any>.pdf`  (picks YearFolder as FY!)
-      2) `<DATA_DIR>/<Company Name>/<year>.pdf`              (picks filename stem as FY!)
-  - Supports 2-Phase execution (`--phase phase_1 --company-start 0 --company-limit 150`,
-    then `--phase phase_2 --company-start 150`).
-  - Uses a human-readable, crash-safe JSON progress tracker (`phase_progress_<phase>.json`)
-    written atomically (`.tmp` -> `fsync` -> `os.replace`) straight to Google Drive.
-  - Zero-hassle restart: re-running the exact same command automatically skips all
-    completed PDFs and resumes right where it left off.
-  - Builds all 3 Deliverable Tiers from Tab 1:
-      Tier 1: Per-PDF `_POC3.xlsx` + `_POC3.json`
-      Tier 2: Per-Company `<Company>_Megasheet.xlsx` (built as each company completes)
-      Tier 3: Global `final_extractions_consolidated.xlsx` & `final_extractions_standalone.xlsx`
-              (incrementally updated every `--merge-every` PDFs + at end of phase)
+Built-in finalized 3-Layer Architecture (no mode flags needed):
+  Layer 0: Decisions API Presence Pre-Screen (`gemini-decision-1`, P >= 0.15 + 2 CARO)
+  Layer 1: Flash-Lite Exhaustive Candidate Harvesting (cached, shortlisted metrics only)
+  Layer 2: Hybrid Decisions API Verification (cloud page slicing + P < 0.85 Flash escalation)
 
-Usage:
-    python POC3/scripts/run_colab_phase.py \
-      --data-dir "/content/drive/MyDrive/Annual_Reports" \
-      --output-dir "/content/drive/MyDrive/Annual_Reports_Outputs" \
-      --phase phase_1 --company-start 0 --company-limit 150 \
-      --l0-prescreen --l2-mode hybrid --workers 2
+In-Place Google Drive Directory Layout (`--dir <ROOT_DIR>`):
+  <ROOT_DIR>/
+  ├── progress_log.json                       # Human-readable atomic JSON tracker (shows last completed company/year)
+  ├── final_extractions_consolidated.xlsx     # Tier 3 Global Master (Phase 1 + Phase 2 seamlessly merged)
+  ├── final_extractions_standalone.xlsx       # Tier 3 Global Master (Phase 1 + Phase 2 seamlessly merged)
+  └── <Company Name>/
+      ├── <Company Name>_Megasheet.xlsx       # Tier 2 Per-Company Megasheet
+      ├── 13.pdf                              # Source PDF (filename = year -> FY13 / March 31, 2013)
+      ├── 13_POC3.xlsx                        # Tier 1 Per-PDF Excel (saved right beside 13.pdf)
+      └── 13_POC3.json                        # Tier 1 Per-PDF JSON audit trail
+
+Simple Usage:
+  # Phase 1 (first 150 companies)
+  python POC3/scripts/run_colab_phase.py --dir "/content/drive/MyDrive/Annual_Reports" --phase 1
+
+  # Resume Phase 1 after Colab disconnect (picks up right after last completed company/year)
+  python POC3/scripts/run_colab_phase.py --dir "/content/drive/MyDrive/Annual_Reports" --phase 1 --resume
+
+  # Phase 2 (remaining companies 150..end; merges seamlessly into the same Global Master Sheets)
+  python POC3/scripts/run_colab_phase.py --dir "/content/drive/MyDrive/Annual_Reports" --phase 2
 """
 from __future__ import annotations
 
@@ -48,106 +50,95 @@ from POC3.export.excel_export import export_to_excel
 from POC3.export.master_builder import build_company_megasheet, build_global_master_sheets
 from POC3.pipeline.paths import derive_paths, normalize_fy_label
 
+# Finalized 3-Layer Production Settings
+OUT_SUFFIX = "_POC3"
+L0_THRESHOLD = 0.15
+L2_ESCALATION_THRESHOLD = 0.85
+CONCURRENCY_PER_PDF = 4
+MERGE_EVERY_N_PDFS = 25
+MAX_RETRIES_PER_PDF = 2
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _extract_year_stem(text: str) -> str | None:
-    """Extract a 2- or 4-digit year stem from folder/file name (e.g., '2013', 'FY13', '2024-25', '13')."""
-    # Prefer 4-digit year 20xx
-    m4 = re.search(r"(20\d{2})", text)
+def _extract_year_stem(filename_stem: str) -> str:
+    """Extract year from PDF filename stem (e.g., '13' -> '13', '2023' -> '2023', 'FY24' -> '24')."""
+    m4 = re.search(r"(20\d{2})", filename_stem)
     if m4:
         return m4.group(1)
-    # Match FYxx or standalone 2-digit year 05..35
-    m2 = re.search(r"(?:FY\s*|_)(\d{2})\b|^(\d{2})$", text, re.IGNORECASE)
+    m2 = re.search(r"(?:FY\s*|_)(\d{2})\b|^(\d{2})$", filename_stem, re.IGNORECASE)
     if m2:
         return m2.group(1) or m2.group(2)
-    digits = re.sub(r"\D", "", text)
-    if len(digits) in (2, 4):
-        return digits
-    return None
+    digits = re.sub(r"\D", "", filename_stem)
+    return digits[-2:] if digits else filename_stem
 
 
-def discover_pdfs(
-    data_dir: Path,
-    company_start: int = 0,
-    company_limit: int | None = None,
+def discover_phase_pdfs(
+    root_dir: Path,
+    phase: int,
+    phase_1_companies: int = 150,
 ) -> tuple[list[str], list[dict[str, str]]]:
     """
-    Scan `data_dir` for company folders and discover PDFs under BOTH layouts:
-      - Layout A: `<data_dir>/<Company>/<YearFolder>/*.pdf` (YearFolder name -> FY)
-      - Layout B: `<data_dir>/<Company>/<year>.pdf`         (filename stem -> FY)
+    Discover company folders under `root_dir` and return PDFs for the requested phase:
+      - phase 1: companies[0 : phase_1_companies]
+      - phase 2: companies[phase_1_companies :]
+    PDF filename is treated as the year (e.g., `13.pdf` -> FY13 / March 31, 2013).
     """
     all_company_dirs = sorted(
-        [d for d in data_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
+        [d for d in root_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
         key=lambda p: p.name.lower(),
     )
-    end_idx = (company_start + company_limit) if company_limit is not None else len(all_company_dirs)
-    selected_dirs = all_company_dirs[company_start:end_idx]
+    if phase == 1:
+        selected_dirs = all_company_dirs[:phase_1_companies]
+    else:
+        selected_dirs = all_company_dirs[phase_1_companies:]
 
+    companies: list[str] = []
     tasks: list[dict[str, str]] = []
-    selected_names: list[str] = []
 
     for comp_dir in selected_dirs:
         company = comp_dir.name
-        selected_names.append(company)
+        companies.append(company)
 
-        # Layout A: Year subdirectories inside company folder
-        year_subdirs = sorted(
-            [d for d in comp_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
+        # Find PDFs inside company folder (supports direct `13.pdf` as well as nested `2013/13.pdf`)
+        pdfs = sorted(
+            [
+                p for p in comp_dir.rglob("*.pdf")
+                if not p.name.endswith("_audit_pages.pdf")
+                and "_chunk" not in p.name
+                and "_audit_subset" not in p.name
+                and not any(part.startswith(".") for part in p.relative_to(comp_dir).parts)
+            ],
             key=lambda p: p.name.lower(),
         )
-        found_in_subdirs = False
-        for ydir in year_subdirs:
-            year_stem = _extract_year_stem(ydir.name)
-            if not year_stem:
-                continue
-            pdfs = sorted(
-                [p for p in ydir.glob("*.pdf") if not p.name.endswith("_audit_pages.pdf") and "_chunk" not in p.name]
-            )
-            for pdf in pdfs:
-                found_in_subdirs = True
-                rel_key = str(pdf.relative_to(data_dir)).replace("\\", "/")
-                fy_short = f"FY{year_stem[-2:]}"
-                tasks.append({
-                    "key": rel_key,
-                    "company": company,
-                    "year_stem": year_stem,
-                    "fy_short": fy_short,
-                    "fy_full": normalize_fy_label(year_stem),
-                    "pdf_path": str(pdf),
-                })
+        for pdf in pdfs:
+            year_stem = _extract_year_stem(pdf.stem)
+            fy_short = f"FY{year_stem[-2:]}" if year_stem.isdigit() else year_stem
+            rel_key = str(pdf.relative_to(root_dir)).replace("\\", "/")
+            tasks.append({
+                "key": rel_key,
+                "company": company,
+                "phase": f"phase_{phase}",
+                "year_stem": year_stem,
+                "fy_short": fy_short,
+                "fy_full": normalize_fy_label(year_stem),
+                "pdf_path": str(pdf),
+                # Tier 1 outputs saved right beside the PDF!
+                "output_xlsx": str(pdf.parent / f"{pdf.stem}{OUT_SUFFIX}.xlsx"),
+                "output_json": str(pdf.parent / f"{pdf.stem}{OUT_SUFFIX}.json"),
+            })
 
-        # Layout B: Direct `<year>.pdf` files inside company folder (if no year subdirs matched)
-        if not found_in_subdirs:
-            pdfs = sorted(
-                [p for p in comp_dir.glob("*.pdf") if not p.name.endswith("_audit_pages.pdf") and "_chunk" not in p.name]
-            )
-            for pdf in pdfs:
-                year_stem = _extract_year_stem(pdf.stem) or pdf.stem
-                rel_key = str(pdf.relative_to(data_dir)).replace("\\", "/")
-                fy_short = f"FY{year_stem[-2:]}" if year_stem.isdigit() else year_stem
-                tasks.append({
-                    "key": rel_key,
-                    "company": company,
-                    "year_stem": year_stem,
-                    "fy_short": fy_short,
-                    "fy_full": normalize_fy_label(year_stem),
-                    "pdf_path": str(pdf),
-                })
-
-    return selected_names, tasks
+    return companies, tasks
 
 
-class JsonProgressLedger:
-    """Crash-safe, human-readable JSON state file persisted on Google Drive."""
+class ProgressLedger:
+    """Single human-readable, crash-safe JSON log stored at `<ROOT_DIR>/progress_log.json`."""
 
-    def __init__(self, path: Path, phase: str, data_dir: str, output_dir: str):
-        self.path = path
-        self.phase = phase
-        self.data_dir = data_dir
-        self.output_dir = output_dir
+    def __init__(self, root_dir: Path):
+        self.root_dir = root_dir
+        self.path = root_dir / "progress_log.json"
         self._lock = asyncio.Lock()
         self.state: dict[str, Any] = self._load_or_init()
 
@@ -156,15 +147,13 @@ class JsonProgressLedger:
             try:
                 return json.loads(self.path.read_text(encoding="utf-8"))
             except Exception as e:
-                print(f"[WARNING] Corrupt progress JSON ({e}); backing up and recreating...")
-                backup = self.path.with_suffix(".corrupt.bak")
-                self.path.rename(backup)
+                print(f"[WARNING] Corrupt progress_log.json ({e}); backing up and recreating...")
+                self.path.rename(self.path.with_suffix(".corrupt.bak"))
         return {
-            "phase": self.phase,
-            "data_dir": self.data_dir,
-            "output_dir": self.output_dir,
-            "created_at": _now_iso(),
+            "root_dir": str(self.root_dir),
+            "pipeline": "3-Layer Hybrid (L0 Decisions + L1 Flash-Lite + L2 Hybrid Decisions)",
             "updated_at": _now_iso(),
+            "last_completed": None,
             "summary": {},
             "pdfs": {},
         }
@@ -175,24 +164,19 @@ class JsonProgressLedger:
         failed = [v for v in pdfs.values() if v.get("status") == "FAILED"]
         pending = [v for v in pdfs.values() if v.get("status") in ("PENDING", "PROCESSING")]
         tot_inr = sum(float(v.get("cost_inr") or 0.0) for v in completed)
-        tot_in = sum(int(v.get("tokens_in") or 0) for v in completed)
-        tot_dec = sum(int(v.get("decisions_tokens_in") or 0) for v in completed)
         self.state["updated_at"] = _now_iso()
         self.state["summary"] = {
-            "total_pdfs": len(pdfs),
+            "total_registered_pdfs": len(pdfs),
             "completed": len(completed),
             "pending": len(pending),
             "failed": len(failed),
             "progress_pct": round(len(completed) / len(pdfs) * 100, 2) if pdfs else 0.0,
             "total_cost_inr": round(tot_inr, 2),
             "avg_cost_inr": round(tot_inr / len(completed), 2) if completed else 0.0,
-            "total_flash_tokens_in": tot_in,
-            "total_decisions_tokens_in": tot_dec,
         }
 
     def _flush_atomic(self) -> None:
         self._recompute_summary()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.state, f, indent=2, ensure_ascii=False)
@@ -200,44 +184,39 @@ class JsonProgressLedger:
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
-    def sync_discovered(self, tasks: list[dict[str, str]], output_root: Path, out_suffix: str) -> None:
-        """Register discovered PDFs & auto-mark any whose Tier 1 `.xlsx` already exists on Drive."""
+    def sync_tasks(self, tasks: list[dict[str, str]]) -> None:
         pdfs = self.state["pdfs"]
         for t in tasks:
             key = t["key"]
-            out_dir = output_root / t["company"] / t["fy_short"]
-            out_xlsx = out_dir / f"{Path(t['pdf_path']).stem}{out_suffix}.xlsx"
-            out_json = out_dir / f"{Path(t['pdf_path']).stem}{out_suffix}.json"
-
+            out_xlsx = Path(t["output_xlsx"])
             entry = pdfs.get(key)
             if entry is None:
                 entry = {
                     "company": t["company"],
                     "fy_short": t["fy_short"],
                     "fy_full": t["fy_full"],
+                    "phase": t["phase"],
                     "pdf_path": t["pdf_path"],
-                    "output_xlsx": str(out_xlsx),
-                    "output_json": str(out_json),
+                    "output_xlsx": t["output_xlsx"],
+                    "output_json": t["output_json"],
                     "status": "PENDING",
                     "attempts": 0,
                     "cost_inr": 0.0,
                     "elapsed_s": 0.0,
                     "cons_found": 0,
                     "std_found": 0,
-                    "tokens_in": 0,
-                    "decisions_tokens_in": 0,
                     "error": None,
                     "updated_at": _now_iso(),
                 }
                 pdfs[key] = entry
             else:
-                # Reset stale PROCESSING entries from a previous Colab crash back to PENDING
+                # Any PDF stuck in PROCESSING from a previous Colab crash resets to PENDING
                 if entry.get("status") == "PROCESSING":
                     entry["status"] = "PENDING"
-                entry["output_xlsx"] = str(out_xlsx)
-                entry["output_json"] = str(out_json)
+                entry["output_xlsx"] = t["output_xlsx"]
+                entry["output_json"] = t["output_json"]
 
-            # Double-check filesystem: if .xlsx already exists, mark COMPLETED
+            # Filesystem truth: if Tier 1 `_POC3.xlsx` already exists beside the PDF, mark COMPLETED
             if out_xlsx.exists() and entry.get("status") != "COMPLETED":
                 entry["status"] = "COMPLETED"
                 entry["error"] = None
@@ -245,77 +224,85 @@ class JsonProgressLedger:
 
         self._flush_atomic()
 
-    async def update(self, key: str, **fields: Any) -> dict[str, Any]:
+    async def mark(self, key: str, *, set_last_completed: bool = False, **fields: Any) -> dict[str, Any]:
         async with self._lock:
             entry = self.state["pdfs"][key]
             entry.update(fields)
             entry["updated_at"] = _now_iso()
+            if set_last_completed:
+                self.state["last_completed"] = {
+                    "company": entry["company"],
+                    "fy": entry["fy_short"],
+                    "pdf": key,
+                    "at": entry["updated_at"],
+                }
             self._flush_atomic()
             return dict(self.state["summary"])
 
-    def get_completed_entries_for_company(self, company: str) -> list[tuple[str, Path]]:
-        out = []
-        for v in self.state["pdfs"].values():
-            if v.get("company") == company and v.get("status") == "COMPLETED":
-                out.append((v["fy_short"], Path(v["output_xlsx"])))
-        return out
-
-    def get_all_completed_entries(self) -> list[tuple[str, str, Path]]:
-        out = []
-        for v in self.state["pdfs"].values():
-            if v.get("status") == "COMPLETED":
-                out.append((v["company"], v["fy_short"], Path(v["output_xlsx"])))
-        return out
+    def get_company_completed(self, company: str) -> list[tuple[str, Path]]:
+        return [
+            (v["fy_short"], Path(v["output_xlsx"]))
+            for v in self.state["pdfs"].values()
+            if v.get("company") == company and v.get("status") == "COMPLETED"
+        ]
 
     def is_company_complete(self, company: str) -> bool:
-        comp_items = [v for v in self.state["pdfs"].values() if v.get("company") == company]
-        return bool(comp_items) and all(v.get("status") == "COMPLETED" for v in comp_items)
+        items = [v for v in self.state["pdfs"].values() if v.get("company") == company]
+        return bool(items) and all(v.get("status") == "COMPLETED" for v in items)
+
+    def get_all_completed_global(self) -> list[tuple[str, str, Path]]:
+        """Return ALL completed PDFs across BOTH Phase 1 and Phase 2 for Global Master Sheets."""
+        return [
+            (v["company"], v["fy_short"], Path(v["output_xlsx"]))
+            for v in self.state["pdfs"].values()
+            if v.get("status") == "COMPLETED" and Path(v["output_xlsx"]).exists()
+        ]
 
 
 async def run_phase(args: argparse.Namespace) -> None:
-    data_dir = Path(args.data_dir).resolve()
-    output_dir = Path(args.output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if not data_dir.is_dir():
-        print(f"ERROR: --data-dir does not exist: {data_dir}")
+    root_dir = Path(args.dir).resolve()
+    if not root_dir.is_dir():
+        print(f"ERROR: Directory not found: {root_dir}")
         sys.exit(1)
 
-    companies, tasks = discover_pdfs(data_dir, args.company_start, args.company_limit)
+    companies, tasks = discover_phase_pdfs(root_dir, args.phase, args.phase_1_companies)
     if not tasks:
-        print(f"No PDFs discovered under {data_dir} (start={args.company_start}, limit={args.company_limit}).")
+        print(f"No PDFs found for Phase {args.phase} under {root_dir}.")
         return
 
-    ledger_path = output_dir / f"phase_progress_{args.phase}.json"
-    ledger = JsonProgressLedger(ledger_path, args.phase, str(data_dir), str(output_dir))
-    ledger.sync_discovered(tasks, output_dir, args.out_suffix)
+    ledger = ProgressLedger(root_dir)
+    ledger.sync_tasks(tasks)
 
-    s = ledger.state["summary"]
-    print("=" * 76)
-    print(f"POC3 COLAB PHASE RUNNER  |  Phase: {args.phase}")
-    print(f"Data Dir:    {data_dir}")
-    print(f"Output Dir:  {output_dir}")
-    print(f"Progress DB: {ledger_path}")
-    print(f"Companies:   {len(companies)} (idx {args.company_start}..{args.company_start + len(companies) - 1})")
-    print(f"PDFs:        {s['total_pdfs']} total | {s['completed']} already done | {s['pending']} pending | {s['failed']} failed")
-    print(f"Pipeline:    model={args.model} | L0={args.l0_prescreen} | L2={args.l2_mode} | workers={args.workers} | conc={args.concurrency}")
-    print("=" * 76, flush=True)
-
-    # Build work queue
+    # Filter queue for this phase
     queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
+    phase_done = 0
+    phase_failed = 0
     for t in tasks:
         entry = ledger.state["pdfs"][t["key"]]
         st = entry.get("status")
-        if st == "COMPLETED" and not args.force:
+        if st == "COMPLETED":
+            phase_done += 1
             continue
-        if st == "FAILED" and not args.retry_failed and entry.get("attempts", 0) >= args.max_retries:
+        if st == "FAILED" and not args.retry_failed and entry.get("attempts", 0) >= MAX_RETRIES_PER_PDF:
+            phase_failed += 1
             continue
         queue.put_nowait(t)
 
+    last_done = ledger.state.get("last_completed")
+    print("=" * 76)
+    print(f"POC3 SCALE RUNNER  |  Phase {args.phase}  |  3-Layer Hybrid (L0 + L1 + Hybrid L2)")
+    print(f"Root Dir:    {root_dir}")
+    print(f"Progress:    {ledger.path.name}")
+    print(f"Companies:   {len(companies)} in Phase {args.phase} | PDFs: {len(tasks)} total ({phase_done} done, {queue.qsize()} to run, {phase_failed} skipped-failed)")
+    if last_done:
+        print(f"Last Saved:  {last_done['company']} ({last_done['fy']}) at {last_done['at']}")
+        print(f"Action:      Resuming right from the next pending PDF...")
+    print("=" * 76, flush=True)
+
     if queue.empty():
-        print("All PDFs in this phase are already COMPLETED! Refreshing Master Sheets...")
-        cons_p, std_p = build_global_master_sheets(ledger.get_all_completed_entries(), output_dir)
-        print(f"Master Sheets ready:\n  - {cons_p}\n  - {std_p}")
+        print(f"Phase {args.phase} is already 100% COMPLETED! Refreshing Global Master Sheets...")
+        c_p, s_p = build_global_master_sheets(ledger.get_all_completed_global(), root_dir)
+        print(f"Global Master Sheets ready:\n  - {c_p}\n  - {s_p}")
         return
 
     merge_lock = asyncio.Lock()
@@ -331,21 +318,19 @@ async def run_phase(args: argparse.Namespace) -> None:
             except asyncio.QueueEmpty:
                 break
 
-            # Honor adaptive 429 cooldown if triggered by any worker
             now = time.time()
             if rate_cooldown_until > now:
                 wait_s = rate_cooldown_until - now
-                print(f"[W{wid}] Adaptive rate-limit cooldown: pausing {wait_s:.1f}s...", flush=True)
+                print(f"[W{wid}] Rate-limit cooldown: pausing {wait_s:.1f}s...", flush=True)
                 await asyncio.sleep(wait_s)
 
             key = t["key"]
             entry = ledger.state["pdfs"][key]
-            out_xlsx = Path(entry["output_xlsx"])
-            out_json = Path(entry["output_json"])
-            out_xlsx.parent.mkdir(parents=True, exist_ok=True)
+            out_xlsx = Path(t["output_xlsx"])
+            out_json = Path(t["output_json"])
 
             attempts = entry.get("attempts", 0) + 1
-            await ledger.update(key, status="PROCESSING", attempts=attempts)
+            await ledger.mark(key, status="PROCESSING", attempts=attempts)
 
             t0 = time.time()
             try:
@@ -356,16 +341,16 @@ async def run_phase(args: argparse.Namespace) -> None:
                 )
                 result = await run_extraction(
                     doc_paths,
-                    model=args.model,
-                    concurrency=args.concurrency,
-                    l2_mode=args.l2_mode,
-                    decisions_confidence_threshold=args.decisions_threshold,
-                    l0_prescreen=args.l0_prescreen,
-                    l0_threshold=args.l0_threshold,
-                    progress_callback=(print if args.verbose else (lambda _msg: None)),
+                    model=DEFAULT_MODEL,
+                    concurrency=CONCURRENCY_PER_PDF,
+                    l2_mode="hybrid",
+                    decisions_confidence_threshold=L2_ESCALATION_THRESHOLD,
+                    l0_prescreen=True,
+                    l0_threshold=L0_THRESHOLD,
+                    progress_callback=(lambda _msg: None),
                 )
 
-                # Atomic write Tier 1 Excel + JSON
+                # Atomic Tier 1 writes right beside the PDF
                 tmp_xlsx = out_xlsx.with_suffix(".xlsx.tmp")
                 export_to_excel(result, tmp_xlsx)
                 os.replace(tmp_xlsx, out_xlsx)
@@ -390,56 +375,49 @@ async def run_phase(args: argparse.Namespace) -> None:
 
                 elapsed = round(time.time() - t0, 1)
                 tot = result.totals
-                summary = await ledger.update(
+                summary = await ledger.mark(
                     key,
+                    set_last_completed=True,
                     status="COMPLETED",
                     cost_inr=tot.get("total_cost_inr", 0.0),
                     elapsed_s=elapsed,
                     cons_found=tot.get("metrics_found_cons", 0),
                     std_found=tot.get("metrics_found_std", 0),
-                    tokens_in=tot.get("tokens_in", 0),
-                    decisions_tokens_in=tot.get("decisions_tokens_in", 0),
                     error=None,
                 )
                 print(
-                    f"[{summary['completed']}/{summary['total_pdfs']} | {summary['progress_pct']:5.1f}%] "
+                    f"[{summary['completed']}/{summary['total_registered_pdfs']} | {summary['progress_pct']:5.1f}%] "
                     f"[W{wid}] OK  {t['company']} ({t['fy_short']}) | "
                     f"Cons={tot.get('metrics_found_cons', 0)} Std={tot.get('metrics_found_std', 0)} | "
                     f"L0={tot.get('l0_shortlisted_metrics', 37)}/37 | "
                     f"₹{tot.get('total_cost_inr', 0.0):.2f} | {elapsed:.1f}s | "
-                    f"PhaseTotal=₹{summary['total_cost_inr']:,.2f}",
+                    f"TotalSpend=₹{summary['total_cost_inr']:,.2f}",
                     flush=True,
                 )
 
-                # Tier 2: Build Per-Company Megasheet once all years for this company finish
+                # Tier 2 (Per-Company Megasheet) + Tier 3 (Global Master Sheets across Phase 1 + 2)
                 async with merge_lock:
                     comp = t["company"]
                     if comp not in built_companies and ledger.is_company_complete(comp):
-                        mega_path = output_dir / comp / f"{comp}_Megasheet.xlsx"
-                        build_company_megasheet(comp, ledger.get_completed_entries_for_company(comp), mega_path)
+                        mega_path = root_dir / comp / f"{comp}_Megasheet.xlsx"
+                        build_company_megasheet(comp, ledger.get_company_completed(comp), mega_path)
                         built_companies.add(comp)
-                        print(f"    -> Tier 2 Megasheet updated: {mega_path.name}", flush=True)
+                        print(f"    -> Tier 2 Megasheet saved: {comp}/{mega_path.name}", flush=True)
 
-                    # Tier 3: Periodically update Global Master Sheets
                     completed_since_merge += 1
-                    if args.merge_every > 0 and completed_since_merge >= args.merge_every:
+                    if completed_since_merge >= MERGE_EVERY_N_PDFS:
                         completed_since_merge = 0
-                        cons_p, std_p = build_global_master_sheets(ledger.get_all_completed_entries(), output_dir)
-                        print(f"    -> Tier 3 Master Sheets synced ({summary['completed']} PDFs): {cons_p.name}, {std_p.name}", flush=True)
+                        c_p, s_p = build_global_master_sheets(ledger.get_all_completed_global(), root_dir)
+                        print(f"    -> Tier 3 Global Master Sheets updated ({summary['completed']} PDFs): {c_p.name}, {s_p.name}", flush=True)
 
             except Exception as e:
                 err_str = str(e)
                 elapsed = round(time.time() - t0, 1)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     rate_cooldown_until = max(rate_cooldown_until, time.time() + 30.0)
-                summary = await ledger.update(
-                    key,
-                    status="FAILED",
-                    elapsed_s=elapsed,
-                    error=err_str[:500],
-                )
+                summary = await ledger.mark(key, status="FAILED", elapsed_s=elapsed, error=err_str[:500])
                 print(
-                    f"[{summary['completed']}/{summary['total_pdfs']} | FAIL] "
+                    f"[{summary['completed']}/{summary['total_registered_pdfs']} | FAIL] "
                     f"[W{wid}] ERR {t['company']} ({t['fy_short']}) after {elapsed:.1f}s: {err_str[:140]}",
                     flush=True,
                 )
@@ -448,41 +426,29 @@ async def run_phase(args: argparse.Namespace) -> None:
 
     await asyncio.gather(*(worker(i + 1) for i in range(args.workers)))
 
-    # Final Tier 3 Master Sheet build at end of run
-    print("\nBuilding final Tier 3 Global Master Sheets...", flush=True)
-    cons_p, std_p = build_global_master_sheets(ledger.get_all_completed_entries(), output_dir)
-    final_s = ledger.state["summary"]
+    # Final Global Master Sheet refresh (Phase 1 + Phase 2 combined!)
+    print("\nRefreshing Global Master Sheets (all completed PDFs across phases)...", flush=True)
+    c_p, s_p = build_global_master_sheets(ledger.get_all_completed_global(), root_dir)
+    fs = ledger.state["summary"]
     print("=" * 76)
     print(f"PHASE {args.phase} RUN FINISHED")
-    print(f"  Completed:     {final_s['completed']} / {final_s['total_pdfs']} ({final_s['progress_pct']}%)")
-    print(f"  Failed:        {final_s['failed']}")
-    print(f"  Total Spend:   ₹{final_s['total_cost_inr']:,.2f} (Avg ₹{final_s['avg_cost_inr']:.2f}/PDF)")
-    print(f"  Progress JSON: {ledger_path}")
-    print(f"  Master Cons:   {cons_p}")
-    print(f"  Master Std:    {std_p}")
+    print(f"  Completed:     {fs['completed']} / {fs['total_registered_pdfs']} ({fs['progress_pct']}%)")
+    print(f"  Failed:        {fs['failed']}")
+    print(f"  Total Spend:   ₹{fs['total_cost_inr']:,.2f} (Avg ₹{fs['avg_cost_inr']:.2f}/PDF)")
+    print(f"  Progress Log:  {ledger.path}")
+    print(f"  Master Cons:   {c_p}")
+    print(f"  Master Std:    {s_p}")
     print("=" * 76, flush=True)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Crash-resumable Colab/Drive Phased Runner for POC3.")
-    parser.add_argument("--data-dir", required=True, help="Root folder containing Company folders on Drive")
-    parser.add_argument("--output-dir", required=True, help="Output folder on Drive for excels, progress JSON & Master Sheets")
-    parser.add_argument("--phase", default="phase_1", help="Phase tag (e.g. phase_1, phase_2)")
-    parser.add_argument("--company-start", type=int, default=0, help="0-based company start index (Phase 1: 0, Phase 2: 150)")
-    parser.add_argument("--company-limit", type=int, default=None, help="Number of companies in this phase (Phase 1: 150, Phase 2: omit)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini extraction model")
-    parser.add_argument("--workers", type=int, default=2, help="Concurrent PDFs in parallel (default: 2, safe for Colab)")
-    parser.add_argument("--concurrency", type=int, default=4, help="Concurrent metric calls per PDF (default: 4)")
-    parser.add_argument("--l0-prescreen", action="store_true", help="Enable Layer 0 Decisions API pre-screening")
-    parser.add_argument("--l0-threshold", type=float, default=0.15, help="Layer 0 probability threshold (default: 0.15)")
-    parser.add_argument("--l2-mode", choices=["flash", "decisions", "hybrid"], default="hybrid", help="Layer 2 mode (default: hybrid)")
-    parser.add_argument("--decisions-threshold", type=float, default=0.85, help="Hybrid L2 escalation threshold (default: 0.85)")
-    parser.add_argument("--out-suffix", default="_POC3", help="Per-PDF output suffix (default: _POC3)")
-    parser.add_argument("--merge-every", type=int, default=25, help="Rebuild global Master Sheets every N completed PDFs (default: 25)")
-    parser.add_argument("--max-retries", type=int, default=2, help="Max attempts per PDF before skipping without --retry-failed")
-    parser.add_argument("--retry-failed", action="store_true", help="Retry previously FAILED PDFs")
-    parser.add_argument("--force", action="store_true", help="Reprocess even if already COMPLETED")
-    parser.add_argument("--verbose", action="store_true", help="Print full per-PDF internal extractor logs")
+    parser = argparse.ArgumentParser(description="Simple, crash-resumable Colab/Drive runner for POC3 (3-Layer Hybrid).")
+    parser.add_argument("--dir", required=True, help="Root folder on Drive containing Company folders (outputs saved in-place)")
+    parser.add_argument("--phase", type=int, choices=[1, 2], default=1, help="Phase 1 (first 150 companies) or Phase 2 (remaining)")
+    parser.add_argument("--resume", action="store_true", help="Resume from progress_log.json (also automatic by default)")
+    parser.add_argument("--retry-failed", action="store_true", help="Retry PDFs previously marked FAILED")
+    parser.add_argument("--phase-1-companies", type=int, default=150, help="Company split between Phase 1 and Phase 2 (default: 150)")
+    parser.add_argument("--workers", type=int, default=2, help="Parallel PDFs at once (default: 2)")
     return parser.parse_args()
 
 
