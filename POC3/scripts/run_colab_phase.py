@@ -52,11 +52,12 @@ from POC3.pipeline.paths import derive_paths, normalize_fy_label
 
 # Finalized 3-Layer Production Settings
 OUT_SUFFIX = "_POC3"
-L0_THRESHOLD = 0.15
+L0_THRESHOLD = 0.12
 L2_ESCALATION_THRESHOLD = 0.85
 CONCURRENCY_PER_PDF = 4
 MERGE_EVERY_N_PDFS = 25
 MAX_RETRIES_PER_PDF = 2
+PDF_TIMEOUT_SECONDS = 720.0
 
 
 def _now_iso() -> str:
@@ -307,12 +308,13 @@ async def run_phase(args: argparse.Namespace) -> None:
 
     merge_lock = asyncio.Lock()
     rate_cooldown_until = 0.0
+    abort_402 = False
     completed_since_merge = 0
     built_companies: set[str] = set()
 
     async def worker(wid: int) -> None:
-        nonlocal rate_cooldown_until, completed_since_merge
-        while True:
+        nonlocal rate_cooldown_until, abort_402, completed_since_merge
+        while not abort_402:
             try:
                 t = queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -323,6 +325,9 @@ async def run_phase(args: argparse.Namespace) -> None:
                 wait_s = rate_cooldown_until - now
                 print(f"[W{wid}] Rate-limit cooldown: pausing {wait_s:.1f}s...", flush=True)
                 await asyncio.sleep(wait_s)
+            if abort_402:
+                queue.task_done()
+                break
 
             key = t["key"]
             entry = ledger.state["pdfs"][key]
@@ -339,15 +344,18 @@ async def run_phase(args: argparse.Namespace) -> None:
                     company_name=t["company"],
                     year_stem=t["year_stem"],
                 )
-                result = await run_extraction(
-                    doc_paths,
-                    model=DEFAULT_MODEL,
-                    concurrency=CONCURRENCY_PER_PDF,
-                    l2_mode="hybrid",
-                    decisions_confidence_threshold=L2_ESCALATION_THRESHOLD,
-                    l0_prescreen=True,
-                    l0_threshold=L0_THRESHOLD,
-                    progress_callback=(lambda _msg: None),
+                result = await asyncio.wait_for(
+                    run_extraction(
+                        doc_paths,
+                        model=DEFAULT_MODEL,
+                        concurrency=CONCURRENCY_PER_PDF,
+                        l2_mode="hybrid",
+                        decisions_confidence_threshold=L2_ESCALATION_THRESHOLD,
+                        l0_prescreen=True,
+                        l0_threshold=L0_THRESHOLD,
+                        progress_callback=(lambda _msg: None),
+                    ),
+                    timeout=PDF_TIMEOUT_SECONDS,
                 )
 
                 # Atomic Tier 1 writes right beside the PDF
@@ -413,6 +421,11 @@ async def run_phase(args: argparse.Namespace) -> None:
             except Exception as e:
                 err_str = str(e)
                 elapsed = round(time.time() - t0, 1)
+                if "402" in err_str and "prepayment" in err_str.lower():
+                    abort_402 = True
+                    await ledger.mark(key, status="PENDING", attempts=max(0, attempts - 1), error=None)
+                    print(f"[ABORT 402] AI Studio prepayment credits depleted — pausing cleanly so you can top up and --resume!", flush=True)
+                    break
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     rate_cooldown_until = max(rate_cooldown_until, time.time() + 30.0)
                 summary = await ledger.mark(key, status="FAILED", elapsed_s=elapsed, error=err_str[:500])

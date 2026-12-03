@@ -51,6 +51,8 @@ pipeline_state.json
 .chunks/
 *_decisions_test.*
 *_hybrid_e2e.*
+analysis/benchmark_100/outputs/
+analysis/benchmark_100/benchmark_progress.json
 
 # Local result dumps (POC1/POC2 ad-hoc JSON exports)
 observation_jsons/

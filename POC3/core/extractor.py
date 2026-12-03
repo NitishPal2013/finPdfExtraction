@@ -422,12 +422,12 @@ async def run_extraction(
             else:
                 tracker.update(doc.pdf_path, "UPLOADING", f"Chunk {chunk_idx+1}/{len(actual_pdf_paths)}")
                 emit(f"[upload] sending {actual_pdf_path.name} to Gemini Files API…")
-                uploaded_file = sync_client.files.upload(file=str(actual_pdf_path))
+                uploaded_file = await asyncio.to_thread(sync_client.files.upload, file=str(actual_pdf_path))
                 uploaded_files.append(uploaded_file)
                 emit(f"[upload] done in {time.time() - t_up:.1f}s — {uploaded_file.name}")
 
                 t_active = time.time()
-                uploaded_file = _wait_for_active(sync_client, uploaded_file)
+                uploaded_file = await asyncio.to_thread(_wait_for_active, sync_client, uploaded_file)
                 emit(f"[upload] file ACTIVE in {time.time() - t_active:.1f}s")
                 content_to_cache = [uploaded_file]
 
@@ -453,7 +453,8 @@ async def run_extraction(
             cache_name = None
             
             try:
-                cache = sync_client.caches.create(
+                cache = await asyncio.to_thread(
+                    sync_client.caches.create,
                     model=model,
                     config=types.CreateCachedContentConfig(
                         contents=content_to_cache,
@@ -739,14 +740,14 @@ async def run_extraction(
         t_clean = time.time()
         for c in caches:
             try:
-                sync_client.caches.delete(name=c.name)
+                await asyncio.to_thread(sync_client.caches.delete, name=c.name)
                 emit(f"[cleanup] cache deleted: {c.name}")
             except Exception as e:
                 emit(f"[cleanup-error] failed to delete cache {c.name}: {e}")
         
         for f in uploaded_files:
             try:
-                sync_client.files.delete(name=f.name)
+                await asyncio.to_thread(sync_client.files.delete, name=f.name)
                 emit(f"[cleanup] uploaded file deleted: {f.name}")
             except Exception as e:
                 emit(f"[cleanup-error] failed to delete file {f.name}: {e}")
