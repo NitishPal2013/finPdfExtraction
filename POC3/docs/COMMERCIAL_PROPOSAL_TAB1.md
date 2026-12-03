@@ -47,21 +47,21 @@ To ensure strict data quality and manageable delivery cycles, the project is exe
 
 ## 4. Transparent Tiered Pricing & Cost Estimation
 
-Following recent architectural optimizations (introducing calibrated presence pre-screening and hybrid verification), we have reduced per-document extraction rates for Small and Medium reports by **₹10 per PDF** while maintaining >98% verified forensic accuracy.
+Following recent architectural optimizations (introducing calibrated presence pre-screening and hybrid verification), we have reduced per-document extraction rates for Small and Medium reports by **₹5 per PDF** while maintaining >98% verified forensic accuracy.
 
 Pricing is structured transparently by document page bracket:
 
 | Document Size Bracket | Page Range | Total PDFs (2013–2026) | Rate per PDF | Estimated Subtotal (INR) |
 | :--- | :--- | ---: | ---: | ---: |
-| **Small** | 1 – 200 pages | 1,766 | **₹20** | **₹35,320** |
-| **Medium** | 201 – 400 pages | 2,320 | **₹40** | **₹92,800** |
+| **Small** | 1 – 200 pages | 1,766 | **₹25** | **₹44,150** |
+| **Medium** | 201 – 400 pages | 2,320 | **₹45** | **₹1,04,400** |
 | **Large** | > 400 pages | 326 | **₹75** | **₹24,450** |
-| **Total Extraction (4,412 PDFs)** | — | **4,412** | **~₹34.58 avg** *(~₹419 / company)* | **₹1,52,570** |
+| **Total Extraction (4,412 PDFs)** | — | **4,412** | **~₹39.21 avg** *(~₹475 / company)* | **₹1,73,000** |
 
 ### Commercial Summary
-- **Estimated Total Extraction Cost (4,412 PDFs):** **₹1,52,570**
+- **Estimated Total Extraction Cost (4,412 PDFs):** **₹1,73,000**
 - **Total Development & Pipeline Engineering Cost:** **₹1,00,000**
-- **Estimated Combined Project Total:** **₹2,52,570** *(all cloud processing and storage overhead included)*
+- **Estimated Combined Project Total:** **₹2,73,000** *(all cloud processing and storage overhead included)*
 
 ---
 
@@ -69,6 +69,6 @@ Pricing is structured transparently by document page bracket:
 
 Final extraction billing is calculated transparently upon completion of each phase based on the exact count of processed PDFs in each page bracket. All cloud storage and infrastructure costs are included.
 
-- **Phase 1 Payment:** Upon delivery of the 150-company dataset (~1,834 PDFs), payment of the actual Phase 1 extraction cost (~₹63,400 est.) plus **50% of the development charge (₹50,000)** is required before proceeding to Phase 2. Phase 2 processing will commence upon receipt of this payment.
-- **Phase 2 Payment:** Upon completion of the remaining 214 companies (~2,578 PDFs), the final invoice will include the remaining **50% of the development charge (₹50,000)** plus the actual Phase 2 extraction cost (~₹89,170 est.).
+- **Phase 1 Payment:** Upon delivery of the 150-company dataset (~1,834 PDFs), payment of the actual Phase 1 extraction cost (~₹71,900 est.) plus **50% of the development charge (₹50,000)** is required before proceeding to Phase 2. Phase 2 processing will commence upon receipt of this payment.
+- **Phase 2 Payment:** Upon completion of the remaining 214 companies (~2,578 PDFs), the final invoice will include the remaining **50% of the development charge (₹50,000)** plus the actual Phase 2 extraction cost (~₹1,01,100 est.).
 - **Invoicing Schedule:** Invoices are issued upon successful delivery of each respective phase's datasets to the shared Google Drive.
