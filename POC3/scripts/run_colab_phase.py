@@ -45,7 +45,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.core.extractor import DEFAULT_MODEL, run_extraction
+from POC3.core.extractor import DEFAULT_MODEL, _wait_for_active, run_extraction
+from POC3.core.gemini_client import make_sync_client
 from POC3.export.excel_export import export_to_excel
 from POC3.export.master_builder import build_company_megasheet, build_global_master_sheets
 from POC3.pipeline.paths import derive_paths, normalize_fy_label
@@ -54,10 +55,26 @@ from POC3.pipeline.paths import derive_paths, normalize_fy_label
 OUT_SUFFIX = "_POC3"
 L0_THRESHOLD = 0.12
 L2_ESCALATION_THRESHOLD = 0.85
-CONCURRENCY_PER_PDF = 4
+CONCURRENCY_PER_PDF = 6
 MERGE_EVERY_N_PDFS = 25
 MAX_RETRIES_PER_PDF = 2
 PDF_TIMEOUT_SECONDS = 720.0
+PREUPLOAD_MAX_SIZE_MB = 29.5  # Only pre-upload single-file PDFs below extractor's 30 MB compression threshold
+
+
+def _is_non_retryable_pdf_error(err_str: str) -> bool:
+    low = err_str.lower()
+    return any(
+        kw in low
+        for kw in (
+            "could not be decoded",
+            "malformed",
+            "password",
+            "encrypted",
+            "invalid pdf",
+            "non-retryable http 400",
+        )
+    )
 
 
 def _now_iso() -> str:
@@ -312,13 +329,80 @@ async def run_phase(args: argparse.Namespace) -> None:
     completed_since_merge = 0
     built_companies: set[str] = set()
 
+    # Free Gemini Files API Pre-Upload Producer Buffer (keeps next `workers + 2` PDFs uploaded & ACTIVE)
+    ready_queue: asyncio.Queue[tuple[dict[str, str], Any | None] | None] = asyncio.Queue(
+        maxsize=max(2, args.workers + 2)
+    )
+    retry_tasks: list[dict[str, str]] = []
+    retry_lock = asyncio.Lock()
+
+    def _upload_and_wait_sync(pdf_path_str: str):
+        client = make_sync_client()
+        up = client.files.upload(file=pdf_path_str)
+        return _wait_for_active(client, up)
+
+    def _delete_file_safe_sync(file_obj: Any) -> None:
+        if file_obj is None:
+            return
+        try:
+            make_sync_client().files.delete(name=file_obj.name)
+        except Exception:
+            pass
+
+    async def preupload_producer() -> None:
+        """Continuously pre-uploads upcoming PDFs (<=29.5 MB) to Gemini Files API so workers never wait on upload."""
+        nonlocal abort_402
+        while not abort_402:
+            t: dict[str, str] | None = None
+            if not queue.empty():
+                t = queue.get_nowait()
+            else:
+                async with retry_lock:
+                    if retry_tasks:
+                        t = retry_tasks.pop(0)
+            if t is None:
+                break
+
+            pre_file = None
+            try:
+                p = Path(t["pdf_path"])
+                size_mb = p.stat().st_size / (1024 * 1024)
+                if size_mb <= PREUPLOAD_MAX_SIZE_MB:
+                    pre_file = await asyncio.wait_for(
+                        asyncio.to_thread(_upload_and_wait_sync, str(p)),
+                        timeout=150.0,
+                    )
+            except Exception as e:
+                err_s = str(e)
+                if "402" in err_s and "prepayment" in err_s.lower():
+                    abort_402 = True
+                    print("[ABORT 402] AI Studio prepayment credits depleted during pre-upload — pausing cleanly!", flush=True)
+                    break
+                # Fall back to normal in-worker upload if pre-upload hiccupped
+                pre_file = None
+
+            if abort_402:
+                await asyncio.to_thread(_delete_file_safe_sync, pre_file)
+                break
+            await ready_queue.put((t, pre_file))
+
+        # Signal all workers to exit
+        for _ in range(args.workers):
+            await ready_queue.put(None)
+
     async def worker(wid: int) -> None:
         nonlocal rate_cooldown_until, abort_402, completed_since_merge
-        while not abort_402:
-            try:
-                t = queue.get_nowait()
-            except asyncio.QueueEmpty:
+        while True:
+            item = await ready_queue.get()
+            if item is None:
+                ready_queue.task_done()
                 break
+
+            t, pre_file = item
+            if abort_402:
+                await asyncio.to_thread(_delete_file_safe_sync, pre_file)
+                ready_queue.task_done()
+                continue
 
             now = time.time()
             if rate_cooldown_until > now:
@@ -326,8 +410,9 @@ async def run_phase(args: argparse.Namespace) -> None:
                 print(f"[W{wid}] Rate-limit cooldown: pausing {wait_s:.1f}s...", flush=True)
                 await asyncio.sleep(wait_s)
             if abort_402:
-                queue.task_done()
-                break
+                await asyncio.to_thread(_delete_file_safe_sync, pre_file)
+                ready_queue.task_done()
+                continue
 
             key = t["key"]
             entry = ledger.state["pdfs"][key]
@@ -353,6 +438,7 @@ async def run_phase(args: argparse.Namespace) -> None:
                         decisions_confidence_threshold=L2_ESCALATION_THRESHOLD,
                         l0_prescreen=True,
                         l0_threshold=L0_THRESHOLD,
+                        preuploaded_file=pre_file,
                         progress_callback=(lambda _msg: None),
                     ),
                     timeout=PDF_TIMEOUT_SECONDS,
@@ -419,25 +505,48 @@ async def run_phase(args: argparse.Namespace) -> None:
                         print(f"    -> Tier 3 Global Master Sheets updated ({summary['completed']} PDFs): {c_p.name}, {s_p.name}", flush=True)
 
             except Exception as e:
-                err_str = str(e)
+                err_str = repr(e) if not str(e) else str(e)
                 elapsed = round(time.time() - t0, 1)
                 if "402" in err_str and "prepayment" in err_str.lower():
                     abort_402 = True
                     await ledger.mark(key, status="PENDING", attempts=max(0, attempts - 1), error=None)
-                    print(f"[ABORT 402] AI Studio prepayment credits depleted — pausing cleanly so you can top up and --resume!", flush=True)
-                    break
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    rate_cooldown_until = max(rate_cooldown_until, time.time() + 30.0)
-                summary = await ledger.mark(key, status="FAILED", elapsed_s=elapsed, error=err_str[:500])
-                print(
-                    f"[{summary['completed']}/{summary['total_registered_pdfs']} | FAIL] "
-                    f"[W{wid}] ERR {t['company']} ({t['fy_short']}) after {elapsed:.1f}s: {err_str[:140]}",
-                    flush=True,
-                )
+                    print("[ABORT 402] AI Studio prepayment credits depleted — pausing cleanly so you can top up and --resume!", flush=True)
+                elif not _is_non_retryable_pdf_error(err_str) and attempts < MAX_RETRIES_PER_PDF:
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        rate_cooldown_until = max(rate_cooldown_until, time.time() + 30.0)
+                    await ledger.mark(key, status="PENDING", elapsed_s=elapsed, error=f"Retry {attempts}/{MAX_RETRIES_PER_PDF}: {err_str[:240]}")
+                    async with retry_lock:
+                        retry_tasks.append(t)
+                    print(
+                        f"[RETRY {attempts}/{MAX_RETRIES_PER_PDF}] [W{wid}] {t['company']} ({t['fy_short']}) "
+                        f"failed after {elapsed:.1f}s ({err_str[:100]}) -> re-queued automatically.",
+                        flush=True,
+                    )
+                else:
+                    summary = await ledger.mark(key, status="FAILED", elapsed_s=elapsed, error=err_str[:500])
+                    print(
+                        f"[{summary['completed']}/{summary['total_registered_pdfs']} | FAIL] "
+                        f"[W{wid}] ERR {t['company']} ({t['fy_short']}) after {elapsed:.1f}s: {err_str[:140]}",
+                        flush=True,
+                    )
             finally:
-                queue.task_done()
+                ready_queue.task_done()
 
-    await asyncio.gather(*(worker(i + 1) for i in range(args.workers)))
+    # Run producer + workers; if retries were queued after producer exited, run a second pass cleanly
+    await asyncio.gather(preupload_producer(), *(worker(i + 1) for i in range(args.workers)))
+    if retry_tasks and not abort_402:
+        print(f"\nRunning automatic retry pass for {len(retry_tasks)} transient-failure PDF(s)...", flush=True)
+        for rt in retry_tasks:
+            queue.put_nowait(rt)
+        retry_tasks.clear()
+        await asyncio.gather(preupload_producer(), *(worker(i + 1) for i in range(args.workers)))
+
+    # Drain any unused pre-uploaded files cleanly on abort
+    while not ready_queue.empty():
+        leftover = ready_queue.get_nowait()
+        if leftover is not None:
+            await asyncio.to_thread(_delete_file_safe_sync, leftover[1])
+        ready_queue.task_done()
 
     # Final Global Master Sheet refresh (Phase 1 + Phase 2 combined!)
     print("\nRefreshing Global Master Sheets (all completed PDFs across phases)...", flush=True)
@@ -461,7 +570,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="Resume from progress_log.json (also automatic by default)")
     parser.add_argument("--retry-failed", action="store_true", help="Retry PDFs previously marked FAILED")
     parser.add_argument("--phase-1-companies", type=int, default=150, help="Company split between Phase 1 and Phase 2 (default: 150)")
-    parser.add_argument("--workers", type=int, default=2, help="Parallel PDFs at once (default: 2)")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel PDFs at once (default: 4)")
     return parser.parse_args()
 
 

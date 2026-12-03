@@ -373,6 +373,7 @@ async def run_extraction(
     decisions_confidence_threshold: float = 0.85,
     l0_prescreen: bool = False,
     l0_threshold: float = 0.15,
+    preuploaded_file: Any | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> ExtractionResultPOC3:
     if l2_mode not in ("flash", "decisions", "hybrid"):
@@ -419,6 +420,11 @@ async def run_extraction(
                 pdf_bytes = actual_pdf_path.read_bytes()
                 pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
                 content_to_cache = [pdf_part]
+            elif preuploaded_file is not None and chunk_idx == 0 and len(actual_pdf_paths) == 1:
+                uploaded_file = preuploaded_file
+                uploaded_files.append(uploaded_file)
+                emit(f"[upload] using pre-uploaded ACTIVE file — {uploaded_file.name}")
+                content_to_cache = [uploaded_file]
             else:
                 tracker.update(doc.pdf_path, "UPLOADING", f"Chunk {chunk_idx+1}/{len(actual_pdf_paths)}")
                 emit(f"[upload] sending {actual_pdf_path.name} to Gemini Files API…")
@@ -431,46 +437,51 @@ async def run_extraction(
                 emit(f"[upload] file ACTIVE in {time.time() - t_active:.1f}s")
                 content_to_cache = [uploaded_file]
 
-            # Optional Layer 0: Decisions API Presence Pre-Screening (runs once on chunk 0, reuses uploaded URI)
+            # Helper to create context cache asynchronously (run in parallel with L0 when L0 is enabled)
+            async def _create_cache_async():
+                t_c = time.time()
+                emit(f"[cache] creating ttl={cache_ttl_seconds}s{chunk_label} …")
+                try:
+                    c_obj = await asyncio.to_thread(
+                        sync_client.caches.create,
+                        model=model,
+                        config=types.CreateCachedContentConfig(
+                            contents=content_to_cache,
+                            system_instruction=system_instruction,
+                            ttl=f"{cache_ttl_seconds}s",
+                        ),
+                    )
+                    caches.append(c_obj)
+                    emit(f"[cache] ready in {time.time() - t_c:.1f}s — {c_obj.name}")
+                    return c_obj.name
+                except Exception as e:
+                    err_msg = str(e)
+                    if "400" in err_msg and "INVALID_ARGUMENT" in err_msg:
+                        emit(f"[WARNING] File rejected by Gemini API Context Cache (likely exceeds Token/Size limits). Using fallback direct content mode. Error: {err_msg[:100]}...")
+                        return None
+                    raise
+
+            # Run Layer 0 Pre-Screening AND Context Cache creation concurrently on chunk 0!
             if l0_prescreen and chunk_idx == 0:
                 from POC3.core.decisions_l0 import run_decisions_layer0
 
-                tracker.update(doc.pdf_path, "L0_SCREENING", "Layer 0 Decisions API Pre-Screen")
-                emit("\n--- LAYER 0: DECISIONS API PRESENCE PRE-SCREENING ---")
+                tracker.update(doc.pdf_path, "L0_SCREENING", "Layer 0 Pre-Screen + Context Cache (parallel)")
+                emit("\n--- LAYER 0: DECISIONS API PRESENCE PRE-SCREENING (+ PARALLEL CACHE) ---")
                 l0_uri = getattr(uploaded_files[0], "uri", None) if len(uploaded_files) == 1 and len(actual_pdf_paths) == 1 else None
-                l0_res = await run_decisions_layer0(
-                    pdf_path=doc.pdf_path,
-                    company_display=doc.company_display,
-                    fy_year=doc.fy_year,
-                    file_uri=l0_uri,
-                    threshold=l0_threshold,
-                    emit=emit,
+                l0_res, cache_name = await asyncio.gather(
+                    run_decisions_layer0(
+                        pdf_path=doc.pdf_path,
+                        company_display=doc.company_display,
+                        fy_year=doc.fy_year,
+                        file_uri=l0_uri,
+                        threshold=l0_threshold,
+                        emit=emit,
+                    ),
+                    _create_cache_async(),
                 )
                 target_metrics_for_l1 = l0_res.shortlisted_metrics
-
-            t_cache = time.time()
-            emit(f"[cache] creating ttl={cache_ttl_seconds}s{chunk_label} …")
-            cache_name = None
-            
-            try:
-                cache = await asyncio.to_thread(
-                    sync_client.caches.create,
-                    model=model,
-                    config=types.CreateCachedContentConfig(
-                        contents=content_to_cache,
-                        system_instruction=system_instruction,
-                        ttl=f"{cache_ttl_seconds}s",
-                    ),
-                )
-                caches.append(cache)
-                cache_name = cache.name
-                emit(f"[cache] ready in {time.time() - t_cache:.1f}s — {cache_name}")
-            except Exception as e:
-                err_msg = str(e)
-                if "400" in err_msg and "INVALID_ARGUMENT" in err_msg:
-                    emit(f"[WARNING] File rejected by Gemini API Context Cache (likely exceeds Token/Size limits). Using fallback direct content mode. Error: {err_msg[:100]}...")
-                else:
-                    raise
+            else:
+                cache_name = await _create_cache_async()
 
             # Layer 1: Candidate Harvesting for this chunk (only shortlisted metrics if L0 enabled)
             tracker.update(doc.pdf_path, "HARVESTING", f"Layer 1 on Chunk {chunk_idx+1}/{len(actual_pdf_paths)} ({len(target_metrics_for_l1)} metrics)")
