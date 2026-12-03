@@ -65,10 +65,50 @@ Pricing is structured transparently by document page bracket:
 
 ---
 
-## 5. Payment Terms & Agreement
+## 5. Payment Terms & Billing Policy
 
-Final extraction billing is calculated transparently upon completion of each phase based on the exact count of processed PDFs in each page bracket. All cloud storage and infrastructure costs are included.
+All totals in Section 4 (**₹1,73,000** extraction / **₹2,73,000** combined) are estimates based on the current **4,412 Annual Report PDFs** in the shared Drive folder. Final phase invoices are calculated strictly from the exact count of successfully processed PDFs in each page bracket (**₹25 / ₹45 / ₹75**) as recorded in `progress_log.json`. All cloud processing and storage costs are included.
 
-- **Phase 1 Payment:** Upon delivery of the 150-company dataset (~1,834 PDFs), payment of the actual Phase 1 extraction cost (~₹71,900 est.) plus **50% of the development charge (₹50,000)** is required before proceeding to Phase 2. Phase 2 processing will commence upon receipt of this payment.
-- **Phase 2 Payment:** Upon completion of the remaining 214 companies (~2,578 PDFs), the final invoice will include the remaining **50% of the development charge (₹50,000)** plus the actual Phase 2 extraction cost (~₹1,01,100 est.).
-- **Invoicing Schedule:** Invoices are issued upon successful delivery of each respective phase's datasets to the shared Google Drive.
+- **Scope Adjustments:** Any newly added companies, fiscal years, or replacement PDFs beyond the current 4,412 documents will be billed at the same agreed bracket rates (**₹25 / ₹45 / ₹75**).
+- **Unreadable / Corrupt PDFs:** Password-protected or corrupted PDFs that cannot be decoded are flagged in the audit log and **excluded from billing** unless a clean replacement file is provided.
+- **Phase 1 Payment:** Upon delivery of the 150-company dataset (~1,834 PDFs), payment of the actual Phase 1 extraction cost (~₹71,900 est.) plus **50% of the development charge (₹50,000)** is due within **7 business days** of invoicing. Phase 2 processing commences upon receipt of Phase 1 payment.
+- **Phase 2 Payment:** Upon completion of the remaining 214 companies (~2,578 PDFs), the final invoice will include the remaining **50% of the development charge (₹50,000)** plus the actual Phase 2 extraction cost (~₹1,01,100 est.), payable within **7 business days** of invoicing.
+
+---
+
+## 6. Commercial Terms, Acceptance & Data Governance
+
+- **Acceptance Window:** Upon delivery of each phase's datasets, the Client has **5 business days** to review and flag any material technical discrepancies. If no issues are raised within this window, the phase delivery is deemed accepted for invoicing.
+- **Scope Boundary:** This agreement covers the extraction of the **37 agreed target financial metrics** across Consolidated and Standalone scopes. Requests for additional metrics beyond the 37 targets or custom post-acceptance re-runs will be scoped and quoted separately.
+- **Intellectual Property & Ownership:** Upon receipt of full payment for each phase, the Client receives **100% ownership** of all delivered Excel workbooks, JSON audit trails, Megasheets, and Global Master Sheets (including full Google Drive file ownership transfer). The Service Provider retains exclusive ownership of the underlying extraction codebase, prompt engineering framework, and pipeline architecture.
+- **Data Confidentiality & Cloud Cleanup:** All source Annual Reports are processed via the Google Gemini API solely for financial metric extraction. Temporary cloud uploads and context caches are automatically deleted immediately upon completion of each PDF.
+
+---
+
+## 7. Agreement & Sign-Off
+
+By signing below (or confirming approval in writing via email referencing this document), both parties agree to the scope, deliverables, tiered pricing, and terms outlined in this Commercial Proposal & Agreement.
+
+### Service Provider
+
+**Name:** Nitish Pal
+
+**Email:** nitishpal2013@gmail.com
+
+**Signature:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+**Date:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+---
+
+### Client
+
+**Name:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+**Organization / Title:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+**Email:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+**Signature:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
+
+**Date:** \_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_\_
