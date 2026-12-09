@@ -341,18 +341,18 @@ async def _finalize_one_metric(
     val = finalized.get("final_value")
     win = finalized.get("winning_candidate")
 
-    # Deterministic PBT vs. EBIT/EBITDA safety net check:
+    # Deterministic PBT vs. EBIT/EBITDA safety net check (applies across ALL source types):
     if val is not None and win is not None:
         metric_name = metric["name"]
-        verbatim = win.get("verbatim_source_text", "").lower()
-        source = win.get("source_type", "")
-        if any(m_type in metric_name for m_type in ["EBIT", "EBITDA"]):
-            if source == "AUDITED_TABLE" and ("before exceptional" in verbatim or "before tax" in verbatim or "profit before tax" in verbatim) and not any(addback in verbatim for addback in ["depreciation", "interest", "finance", "amortisation"]):
-                emit(f"[{label}] Deterministic rejection triggered: candidate verbatim '{win.get('verbatim_source_text')}' is statutory PBT, NOT EBIT/EBITDA!")
+        verbatim = win.get("verbatim_source_text", "") or ""
+        if "Margin" not in metric_name and any(m_type in metric_name for m_type in ["EBIT", "EBITDA"]):
+            if _is_statutory_pbt_verbatim(verbatim):
+                emit(f"[{label}] Deterministic rejection triggered: candidate verbatim '{win.get('verbatim_source_text')}' is statutory PBT, NOT {metric_name}!")
                 finalized["final_value"] = None
                 finalized["winning_candidate"] = None
-                finalized["rejection_audit_log"].append(
-                    f"[REJECTED via Deterministic Python Rule]: Rejected '{win.get('verbatim_source_text')}' on page {win.get('page_number')} as it represents Profit Before Tax (PBT) rather than {metric_name}."
+                _append_audit_log(
+                    finalized,
+                    f"[REJECTED via Deterministic Python Rule]: Rejected '{win.get('verbatim_source_text')}' on page {win.get('page_number')} as it represents Profit Before Tax (PBT) rather than {metric_name}.",
                 )
                 val = None
 
@@ -407,6 +407,16 @@ def _has_explicit_ebit_cue(text: str) -> bool:
     return bool(_EXPLICIT_EBIT_CUE_RE.search(text)) or bool(_POST_DEP_RE.search(text))
 
 
+def _is_statutory_pbt_verbatim(text: str) -> bool:
+    """Return True if verbatim text represents statutory Profit Before Tax (PBT) rather than EBIT/EBITDA."""
+    if not text:
+        return False
+    low = text.lower()
+    pbt_trigger = ("before exceptional" in low or "before tax" in low or "profit before tax" in low)
+    addbacks = ("depreciation", "interest", "finance", "amortisation", "amortization")
+    return pbt_trigger and not any(ab in low for ab in addbacks)
+
+
 def _append_audit_log(item: dict, entry: str) -> None:
     if not isinstance(item.get("rejection_audit_log"), list):
         item["rejection_audit_log"] = []
@@ -437,31 +447,27 @@ def _apply_post_processing_guards(metrics: list[dict], scope_name: str, emit: Ca
         val1_clean = _normalize_val(val1)
         val2_clean = _normalize_val(val2)
         if val1_clean is not None and val2_clean is not None and val1_clean == val2_clean:
-            def _combined_text(m_obj: dict) -> str:
+            def _source_text(m_obj: dict) -> str:
                 wc = m_obj.get("winning_candidate") or {}
                 parts = [
                     wc.get("verbatim_source_text") or "",
+                    wc.get("table_or_section") or "",
                     wc.get("table_or_section_title") or "",
-                    wc.get("forensic_reasoning_log") or "",
-                    m_obj.get("final_forensic_summary") or "",
                 ]
                 return " ".join(str(p) for p in parts if p)
 
-            ebit_text = _combined_text(ebit_m)
-            ebitda_text = _combined_text(ebitda_m)
+            ebit_src = _source_text(ebit_m)
+            ebitda_src = _source_text(ebitda_m)
 
-            case_a = (_is_pre_depreciation_text(ebit_text) or _is_pre_depreciation_text(ebitda_text)) and not _has_explicit_ebit_cue(ebit_text)
-            has_ebitda_val = (m_map.get("EBITDA") or {}).get("final_value") is not None
-            has_ebit_val = (m_map.get("EBIT") or {}).get("final_value") is not None
-            case_b = (not _has_explicit_ebit_cue(ebit_text)) and (not _has_explicit_ebit_cue(ebitda_text)) and has_ebitda_val and (not has_ebit_val)
+            case_a = (_is_pre_depreciation_text(ebit_src) or _is_pre_depreciation_text(ebitda_src)) and not _has_explicit_ebit_cue(ebit_src)
 
             emit(f"[{scope_name}] Duplicate Margin detected (EBIT Margin: {val1}, EBITDA Margin: {val2}). Applying EBIT/EBITDA Margin Guard.")
-            if case_a or case_b:
+            if case_a:
                 ebit_m["final_value"] = None
                 ebit_m["winning_candidate"] = None
                 _append_audit_log(
                     ebit_m,
-                    f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: Identical margin value ('{val1}') matches EBITDA context/disclosed EBITDA without disclosed EBIT. Kept EBITDA Margin and rejected duplicate EBIT Margin.",
+                    f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: Identical margin value ('{val1}') matches explicit pre-depreciation/EBITDA source text. Kept EBITDA Margin and rejected duplicate EBIT Margin.",
                 )
             else:
                 ebitda_m["final_value"] = None
@@ -509,7 +515,20 @@ def _apply_post_processing_guards(metrics: list[dict], scope_name: str, emit: Ca
                         "[REJECTED via Deterministic CARO Firewall]: Standalone CARO Clause (xvii) details are not applicable to Consolidated Financial Statements.",
                     )
 
-    # Guard 4: EBIT / Adjusted EBIT Pre-Depreciation & EBITDA Duplicate Firewall
+    # Guard 4: Statutory PBT + EBIT/Adjusted EBIT Pre-Depreciation & EBITDA Duplicate Firewalls
+    for target_name in ("EBIT", "EBITDA", "Adjusted EBIT", "Adjusted EBITDA"):
+        item = m_map.get(target_name)
+        if item and item.get("final_value") is not None:
+            verbatim = (item.get("winning_candidate") or {}).get("verbatim_source_text", "") or ""
+            if _is_statutory_pbt_verbatim(verbatim):
+                emit(f"[{scope_name}] Statutory PBT leaked into {target_name} ({item.get('final_value')}). Applying PBT Firewall.")
+                item["final_value"] = None
+                item["winning_candidate"] = None
+                _append_audit_log(
+                    item,
+                    f"[REJECTED via Deterministic PBT Firewall]: '{target_name}' cannot be sourced from statutory Profit Before Tax (PBT: '{verbatim[:120]}').",
+                )
+
     for target_name in ("EBIT", "Adjusted EBIT"):
         item = m_map.get(target_name)
         if item and item.get("final_value") is not None:
@@ -713,14 +732,12 @@ async def run_extraction(
                 metric_by_name = {m["name"]: m for m in METRIC_METADATA}
                 esc_tasks = []
                 for mname, target_scope in decisions_res.low_confidence_slots:
+                    # Pass ALL harvested candidates to escalated Layer 2 so mis-tagged L1 candidates aren't hidden.
                     cands = harvested_candidates.get(mname, [])
-                    scoped_cands = [
-                        c for c in cands if c.get("entity_context") in (target_scope, "Unclear")
-                    ] or cands
-                    if scoped_cands and mname in metric_by_name:
+                    if cands and mname in metric_by_name:
                         esc_tasks.append(_finalize_one_metric(
                             metric=metric_by_name[mname],
-                            candidates=scoped_cands,
+                            candidates=cands,
                             client=async_client,
                             model=model,
                             cache_name=cache_name,

@@ -47,7 +47,7 @@ To ensure strict data quality and manageable delivery cycles, the project is exe
 
 ## 4. Transparent Tiered Pricing & Cost Estimation
 
-Following recent architectural optimizations (introducing calibrated hybrid verification and deterministic accounting firewalls), we have reduced per-document extraction rates for Small and Medium reports by **₹5 per PDF** while maintaining >98% verified forensic accuracy.
+Following recent architectural optimizations (introducing calibrated hybrid verification and deterministic accounting firewalls), we have reduced per-document extraction rates for Small and Medium reports by **₹5 per PDF** while maintaining >95% verified forensic accuracy.
 
 Pricing is structured transparently by document page bracket:
 

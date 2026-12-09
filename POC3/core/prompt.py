@@ -163,9 +163,9 @@ Inspect each candidate's page proofs, `scope_conviction_proof`, and table contex
 - Record rejections in `rejection_audit_log`: e.g., "[REJECTED Candidate on Page X]: Rejected Segment Report / CARO Standalone annexure figure; out of scope for Consolidated group performance."""
 
         step3_text = """STEP 3: ENTITY SCOPE TARGETING & CONVICTION AUDIT (CONSOLIDATED FINALIZATION PASS)
-Look ONLY at the surviving, whole-company, formula-valid candidates from Step 2:
-- You are executing the CONSOLIDATED disclosures pass. You MUST evaluate candidates that belong to `entity_context: "Consolidated"` (or `entity_context: "Unclear"` if scope is not explicitly marked).
-- Carefully inspect each candidate's `scope_conviction_proof` and surrounding text. If a candidate is explicitly tagged as `entity_context: "Standalone"`, OR if the running header/table context on its physical page (`page_number`) clearly belongs to Standalone Financial Statements / Standalone Directors' Report, you MUST REJECT it immediately during this Consolidated pass!
+Look at ALL harvested candidates that survived Steps 1–2:
+- You are executing the CONSOLIDATED disclosures pass. Determine each candidate's true scope directly from its physical page (`page_number`: running headers, table titles, column headers, and audited statements), treating Layer 1's preliminary `entity_context` tag ONLY as a hint — do not reject a candidate merely because Layer 1 mis-tagged it, and conversely REJECT any candidate whose physical page/column is actually Standalone!
+- Carefully inspect each candidate's `scope_conviction_proof` and physical page proofs. If the running header, table title, or column header on its physical page (`page_number`) belongs to Standalone Financial Statements / Standalone Results, you MUST REJECT it immediately during this Consolidated pass!
 - 🚨 CONSOLIDATED VS. STANDALONE CELL VERIFICATION (REIT / TRUST PARITY RULE): When evaluating Consolidated disclosures (especially in REITs, InvITs, and multi-entity trusts where Trust-level distributions or Net Distributable Cash Flow / NDCF are reported across both scopes), DO NOT blindly copy or assume that the Consolidated number is identical to the Standalone number! Even if Standalone and Consolidated figures differ by only 0.01M due to rounding across group SPV inputs (`10,625.79 vs 10,625.80`), you MUST verify and extract the exact numerical digits verbatim from the Consolidated Financial Statements / Notes table (`page_number`) during this Consolidated pass.
 - Select the single best Consolidated winning candidate."""
     else:
@@ -176,9 +176,9 @@ Inspect each candidate's page proofs, `scope_conviction_proof`, and table contex
 - Record rejections in `rejection_audit_log`: e.g., "[REJECTED Candidate on Page X]: Rejected Subsidiary figure; out of scope for Standalone parent entity."""
 
         step3_text = """STEP 3: ENTITY SCOPE TARGETING & CONVICTION AUDIT (STANDALONE FINALIZATION PASS)
-Look ONLY at the surviving, whole-company, formula-valid candidates from Step 2:
-- You are executing the STANDALONE disclosures pass. You MUST evaluate candidates that belong to `entity_context: "Standalone"` (or `entity_context: "Unclear"` if scope is not explicitly marked).
-- Carefully inspect each candidate's `scope_conviction_proof` and surrounding text. If a candidate is explicitly tagged as `entity_context: "Consolidated"`, OR if the running header/table context on its physical page (`page_number`) clearly belongs to Consolidated Financial Statements, you MUST REJECT it immediately during this Standalone pass!
+Look at ALL harvested candidates that survived Steps 1–2:
+- You are executing the STANDALONE disclosures pass. Determine each candidate's true scope directly from its physical page (`page_number`: running headers, table titles, column headers, and audited statements), treating Layer 1's preliminary `entity_context` tag ONLY as a hint — do not reject a candidate merely because Layer 1 mis-tagged it, and conversely REJECT any candidate whose physical page/column is actually Consolidated!
+- Carefully inspect each candidate's `scope_conviction_proof` and physical page proofs. If the running header, table title, or column header on its physical page (`page_number`) belongs to Consolidated Financial Statements / Consolidated Results, you MUST REJECT it immediately during this Standalone pass!
 - 🚨 TABLE HEADER VS. NARRATIVE CHAPTER BOUNDARY FIREWALL: Be extremely vigilant when evaluating tables embedded within management narrative chapters (such as `Key Financial Performance Ratios` tables inside the Directors' Report or MD&A). Even if the surrounding chapter narrative discusses Standalone parent operations, summary tables embedded on those pages frequently present CONSOLIDATED group figures (`Consolidated ROE`, `Consolidated EBITDA Margin`, `Group Net Debt`). You must inspect the table's structural header and audited statement benchmarks; if the ratio table reflects group/consolidated performance, immediately reject it during this Standalone pass!
 - Select the single best Standalone winning candidate."""
 
@@ -204,11 +204,13 @@ YOUR TASK — EXECUTE THESE 4 SELECTION STEPS IN STRICT ORDER:
 
 {step1_text}
 
-STEP 2: METRIC-SPECIFIC FORMULA & EXCLUSION VERIFICATION
-For surviving whole-company candidates, enforce the METRIC-SPECIFIC CLEARANCE & FORMULA RULES above:
+STEP 2: METRIC-SPECIFIC FORMULA, PERIOD & ZERO-PROXY VERIFICATION
+For surviving whole-company candidates, enforce the METRIC-SPECIFIC CLEARANCE & FORMULA RULES above plus these two universal audit laws:
 - Examine the verbatim text: does it prove that required exclusions (like Depreciation, Interest, Taxes, or Exceptional Items) were actually removed?
-- If a candidate violates the ban rules (e.g. selecting PBT as EBITDA), REJECT IMMEDIATELY!
-- Record rejections: e.g., "[REJECTED Candidate on Page Y]: Violated Proof of Exclusions rule; line item is after D&A."
+- 🚨 ZERO-PROXY / INDUSTRY APPLICABILITY RULE: If `{metric['name']}` does not apply to this company's industry or is not explicitly disclosed in the report, you MUST set `final_value: null` and reject all candidates. NEVER invent or substitute a "closest equivalent" (e.g., never substitute EBITDA for banking PPOP, Gross Indebtedness or Debt-Equity ratio for Net Debt, or unrelated CARO clauses like loan defaults `(viii)` for Cash Loss).
+- 🚨 FULL-YEAR PERIOD VERIFICATION: Verify that the candidate represents the FULL target fiscal year (`FY`). IMMEDIATELY REJECT single-quarter (`Q1`, `Q2`, `Q3`, `Q4`), half-year (`H1`, `9M`), or quarterly-annualized metrics.
+- If a candidate violates any rule (e.g. selecting PBT as EBITDA, or substituting a proxy metric), REJECT IMMEDIATELY!
+- Record rejections: e.g., "[REJECTED Candidate on Page Y]: Violated Proof of Exclusions rule / wrong period / invalid proxy."
 
 {step3_text}
 
