@@ -2,7 +2,7 @@
 
 ## 1. Project Overview & Scope
 
-This agreement outlines the technical and commercial terms for the automated forensic extraction of **37 high-precision financial metrics** from historical corporate Annual Reports. Our proprietary three-layer hybrid multimodal AI architecture accurately extracts and isolates both **Consolidated** and **Standalone** metrics, replacing hundreds of hours of manual accounting audits with high-accuracy, fully traceable data pipelines.
+This agreement outlines the technical and commercial terms for the automated forensic extraction of **37 high-precision financial metrics** from historical corporate Annual Reports. Our proprietary two-layer hybrid multimodal AI architecture accurately extracts and isolates both **Consolidated** and **Standalone** metrics, replacing hundreds of hours of manual accounting audits with high-accuracy, fully traceable data pipelines.
 
 The Total Project Scope is defined by the following parameters:
 
@@ -47,7 +47,7 @@ To ensure strict data quality and manageable delivery cycles, the project is exe
 
 ## 4. Transparent Tiered Pricing & Cost Estimation
 
-Following recent architectural optimizations (introducing calibrated presence pre-screening and hybrid verification), we have reduced per-document extraction rates for Small and Medium reports by **₹5 per PDF** while maintaining >98% verified forensic accuracy.
+Following recent architectural optimizations (introducing calibrated hybrid verification and deterministic accounting firewalls), we have reduced per-document extraction rates for Small and Medium reports by **₹5 per PDF** while maintaining >98% verified forensic accuracy.
 
 Pricing is structured transparently by document page bracket:
 

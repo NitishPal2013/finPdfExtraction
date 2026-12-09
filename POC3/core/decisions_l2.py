@@ -420,6 +420,7 @@ async def run_decisions_layer2(
             audit_log: list[str] = []
             eligible: list[tuple[int, float, float]] = []
             ambiguous = False
+            any_in_scope = False
 
             for i, c in enumerate(cands):
                 s_ans = merged_answers.get(f"scope_{m_idx}_{i}", {})
@@ -428,9 +429,15 @@ async def run_decisions_layer2(
                 scope_p = float(s_ans.get("probabilities", {}).get(scope, 0.0))
                 valid_p = float(v_ans.get("noul", 0.0))
 
-                # Detect borderline confidence on either scope or validity
-                if (0.25 <= valid_p < confidence_threshold and pred_scope == scope) or (
-                    0.30 <= scope_p < confidence_threshold and valid_p >= valid_threshold
+                if pred_scope == scope or scope_p >= 0.30:
+                    any_in_scope = True
+
+                # Decisions API excels at scope classification (94-99% accuracy),
+                # but as a 0-thinking-token classifier it can over-reject valid accounting
+                # candidates (P(valid) = 0.02-0.23). Whenever a candidate matches the target
+                # scope and is not accepted with high confidence, escalate to Flash-Lite L2.
+                if (pred_scope == scope and valid_p < confidence_threshold) or (
+                    0.30 <= scope_p < confidence_threshold
                 ):
                     ambiguous = True
 
@@ -462,7 +469,7 @@ async def run_decisions_layer2(
                 else:
                     ambiguous = True
 
-            if winner_conf < confidence_threshold:
+            if any_in_scope and winner_conf < confidence_threshold:
                 ambiguous = True
 
             if ambiguous:

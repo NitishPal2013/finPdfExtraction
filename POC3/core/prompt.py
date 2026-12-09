@@ -13,11 +13,22 @@ from __future__ import annotations
 import json
 from POC3.core.metrics import METRIC_METADATA, MetricDef
 
-# Mandatory statutory CARO Clause (xvii) metrics always included in Layer 1
-# because "NOT_INCURRED" statements naturally score low on affirmative presence checks.
+# Core high-frequency / high-miss metrics & statutory CARO Clause (xvii) metrics always
+# included in Layer 1 (bypassing Layer 0 pruning so rare/subtle disclosures aren't dropped).
 L0_ALWAYS_INCLUDE_METRICS: frozenset[str] = frozenset({
     "Cash Loss",
     "Cash Loss Incurrence Status",
+    "EBITDA",
+    "EBITDA Margin",
+    "EBIT",
+    "EBIT Margin",
+    "Adjusted EBITDA",
+    "Adjusted EBIT",
+    "Net Debt",
+    "Net Surplus Cash",
+    "Free Cash Flow (FCF)",
+    "GAAP One-time Adjustment",
+    "Cash Earnings",
 })
 
 

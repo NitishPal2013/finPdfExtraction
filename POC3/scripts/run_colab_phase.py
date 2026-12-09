@@ -2,10 +2,10 @@
 """
 Ultra-Simple, Crash-Resumable Phased Scale Runner for Google Colab & Drive (POC3).
 
-Built-in finalized 3-Layer Architecture (no mode flags needed):
-  Layer 0: Decisions API Presence Pre-Screen (`gemini-decision-1`, P >= 0.15 + 2 CARO)
-  Layer 1: Flash-Lite Exhaustive Candidate Harvesting (cached, shortlisted metrics only)
-  Layer 2: Hybrid Decisions API Verification (cloud page slicing + P < 0.85 Flash escalation)
+Built-in finalized 2-Layer Fixed Hybrid Architecture (no mode flags needed):
+  Layer 1: Flash-Lite Exhaustive Candidate Harvesting (all 37 metrics, cached PDF)
+  Layer 2: Hybrid Decisions API Verification (cloud page slicing + P < 0.85 Flash-Lite escalation)
+           + Deterministic Post-Processing Accounting Firewalls
 
 In-Place Google Drive Directory Layout (`--dir <ROOT_DIR>`):
   <ROOT_DIR>/
@@ -51,9 +51,8 @@ from POC3.export.excel_export import export_to_excel
 from POC3.export.master_builder import build_company_megasheet, build_global_master_sheets
 from POC3.pipeline.paths import derive_paths, normalize_fy_label
 
-# Finalized 3-Layer Production Settings
+# Finalized 2-Layer Fixed Hybrid Production Settings
 OUT_SUFFIX = "_POC3"
-L0_THRESHOLD = 0.12
 L2_ESCALATION_THRESHOLD = 0.85
 CONCURRENCY_PER_PDF = 6
 MERGE_EVERY_N_PDFS = 25
@@ -169,7 +168,7 @@ class ProgressLedger:
                 self.path.rename(self.path.with_suffix(".corrupt.bak"))
         return {
             "root_dir": str(self.root_dir),
-            "pipeline": "3-Layer Hybrid (L0 Decisions + L1 Flash-Lite + L2 Hybrid Decisions)",
+            "pipeline": "2-Layer Fixed Hybrid (L1 Flash-Lite 37 Metrics + L2 Hybrid Decisions/Flash + Deterministic Firewalls)",
             "updated_at": _now_iso(),
             "last_completed": None,
             "summary": {},
@@ -308,7 +307,7 @@ async def run_phase(args: argparse.Namespace) -> None:
 
     last_done = ledger.state.get("last_completed")
     print("=" * 76)
-    print(f"POC3 SCALE RUNNER  |  Phase {args.phase}  |  3-Layer Hybrid (L0 + L1 + Hybrid L2)")
+    print(f"POC3 SCALE RUNNER  |  Phase {args.phase}  |  2-Layer Fixed Hybrid (L1 37 Metrics + Hybrid L2)")
     print(f"Root Dir:    {root_dir}")
     print(f"Progress:    {ledger.path.name}")
     print(f"Companies:   {len(companies)} in Phase {args.phase} | PDFs: {len(tasks)} total ({phase_done} done, {queue.qsize()} to run, {phase_failed} skipped-failed)")
@@ -436,8 +435,7 @@ async def run_phase(args: argparse.Namespace) -> None:
                         concurrency=CONCURRENCY_PER_PDF,
                         l2_mode="hybrid",
                         decisions_confidence_threshold=L2_ESCALATION_THRESHOLD,
-                        l0_prescreen=True,
-                        l0_threshold=L0_THRESHOLD,
+                        l0_prescreen=False,
                         preuploaded_file=pre_file,
                         progress_callback=(lambda _msg: None),
                     ),
@@ -483,7 +481,7 @@ async def run_phase(args: argparse.Namespace) -> None:
                     f"[{summary['completed']}/{summary['total_registered_pdfs']} | {summary['progress_pct']:5.1f}%] "
                     f"[W{wid}] OK  {t['company']} ({t['fy_short']}) | "
                     f"Cons={tot.get('metrics_found_cons', 0)} Std={tot.get('metrics_found_std', 0)} | "
-                    f"L0={tot.get('l0_shortlisted_metrics', 37)}/37 | "
+                    f"L2Esc={tot.get('l2_escalated_slots', 0)} | "
                     f"₹{tot.get('total_cost_inr', 0.0):.2f} | {elapsed:.1f}s | "
                     f"TotalSpend=₹{summary['total_cost_inr']:,.2f}",
                     flush=True,
@@ -564,7 +562,7 @@ async def run_phase(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Simple, crash-resumable Colab/Drive runner for POC3 (3-Layer Hybrid).")
+    parser = argparse.ArgumentParser(description="Simple, crash-resumable Colab/Drive runner for POC3 (2-Layer Fixed Hybrid).")
     parser.add_argument("--dir", required=True, help="Root folder on Drive containing Company folders (outputs saved in-place)")
     parser.add_argument("--phase", type=int, choices=[1, 2], default=1, help="Phase 1 (first 150 companies) or Phase 2 (remaining)")
     parser.add_argument("--resume", action="store_true", help="Resume from progress_log.json (also automatic by default)")

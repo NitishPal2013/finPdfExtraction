@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import random
+import re
 import sys as _sys
 import time
 import traceback
@@ -363,6 +364,181 @@ async def _finalize_one_metric(
     }
 
 
+# ── Deterministic Post-Processing Firewalls & Guards ─────────────────────────
+_PRE_DEP_RE = re.compile(
+    r"\b(ebitda|ebidta|pbdit|pbidt|pbdita|pbdt)\b|"
+    r"\bbefore\b[^.;\n]{0,65}\b(depreciation|amorti[sz]ation)\b",
+    re.IGNORECASE,
+)
+_POST_DEP_RE = re.compile(
+    r"\b(after|less\s*:?|net\s+of)\s+(depreciation|amorti[sz]ation)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_EBIT_CUE_RE = re.compile(
+    r"\b(ebit\s+margin|pbit\s+margin|operating\s+ebit|ebit\s*/|pbit\s*/)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_val(v: Any) -> Any:
+    """Normalize extracted currency/percentage strings to comparable floats when possible."""
+    if v is None:
+        return None
+    s = str(v).replace("%", "").replace(",", "").replace("₹", "").replace("Rs.", "").replace("Rs", "").strip().lower()
+    for word in ["crore", "crores", "cr", "lakh", "lakhs", "lac", "lacs", "million", "millions", "mn", "billion", "billions", "bn", "inr", "usd"]:
+        s = s.replace(word, "").strip()
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _is_pre_depreciation_text(text: str) -> bool:
+    """Return True if text explicitly describes a pre-depreciation (EBITDA/PBDIT) measure."""
+    if not text:
+        return False
+    return bool(_PRE_DEP_RE.search(text)) and not bool(_POST_DEP_RE.search(text))
+
+
+def _has_explicit_ebit_cue(text: str) -> bool:
+    """Return True if text explicitly identifies EBIT/PBIT or post-depreciation operating profit."""
+    if not text:
+        return False
+    return bool(_EXPLICIT_EBIT_CUE_RE.search(text)) or bool(_POST_DEP_RE.search(text))
+
+
+def _append_audit_log(item: dict, entry: str) -> None:
+    if not isinstance(item.get("rejection_audit_log"), list):
+        item["rejection_audit_log"] = []
+    item["rejection_audit_log"].append(entry)
+
+
+def _apply_post_processing_guards(metrics: list[dict], scope_name: str, emit: Callable[[str], None] = print) -> None:
+    """Apply deterministic cross-metric consistency and anti-hallucination firewalls."""
+    m_map = {m["metric_target"]: m for m in metrics}
+
+    # Guard 1: Smarter EBIT Margin vs EBITDA Margin Guard
+    ebit_m = m_map.get("EBIT Margin")
+    ebitda_m = m_map.get("EBITDA Margin")
+    if ebit_m and ebit_m.get("final_value") is not None:
+        ebit_m_verbatim = (ebit_m.get("winning_candidate") or {}).get("verbatim_source_text", "") or ""
+        if _is_pre_depreciation_text(ebit_m_verbatim):
+            emit(f"[{scope_name}] Pre-depreciation verbatim detected in EBIT Margin ({ebit_m.get('final_value')}). Applying Pre-Depreciation Margin Guard.")
+            ebit_m["final_value"] = None
+            ebit_m["winning_candidate"] = None
+            _append_audit_log(
+                ebit_m,
+                "[REJECTED via Deterministic Pre-Depreciation Margin Guard]: Verbatim text describes a pre-depreciation (EBITDA/PBDIT) margin, not EBIT Margin.",
+            )
+
+    if ebit_m and ebitda_m:
+        val1 = ebit_m.get("final_value")
+        val2 = ebitda_m.get("final_value")
+        val1_clean = _normalize_val(val1)
+        val2_clean = _normalize_val(val2)
+        if val1_clean is not None and val2_clean is not None and val1_clean == val2_clean:
+            def _combined_text(m_obj: dict) -> str:
+                wc = m_obj.get("winning_candidate") or {}
+                parts = [
+                    wc.get("verbatim_source_text") or "",
+                    wc.get("table_or_section_title") or "",
+                    wc.get("forensic_reasoning_log") or "",
+                    m_obj.get("final_forensic_summary") or "",
+                ]
+                return " ".join(str(p) for p in parts if p)
+
+            ebit_text = _combined_text(ebit_m)
+            ebitda_text = _combined_text(ebitda_m)
+
+            case_a = (_is_pre_depreciation_text(ebit_text) or _is_pre_depreciation_text(ebitda_text)) and not _has_explicit_ebit_cue(ebit_text)
+            has_ebitda_val = (m_map.get("EBITDA") or {}).get("final_value") is not None
+            has_ebit_val = (m_map.get("EBIT") or {}).get("final_value") is not None
+            case_b = (not _has_explicit_ebit_cue(ebit_text)) and (not _has_explicit_ebit_cue(ebitda_text)) and has_ebitda_val and (not has_ebit_val)
+
+            emit(f"[{scope_name}] Duplicate Margin detected (EBIT Margin: {val1}, EBITDA Margin: {val2}). Applying EBIT/EBITDA Margin Guard.")
+            if case_a or case_b:
+                ebit_m["final_value"] = None
+                ebit_m["winning_candidate"] = None
+                _append_audit_log(
+                    ebit_m,
+                    f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: Identical margin value ('{val1}') matches EBITDA context/disclosed EBITDA without disclosed EBIT. Kept EBITDA Margin and rejected duplicate EBIT Margin.",
+                )
+            else:
+                ebitda_m["final_value"] = None
+                ebitda_m["winning_candidate"] = None
+                _append_audit_log(
+                    ebitda_m,
+                    f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: EBITDA Margin cannot equal EBIT Margin (identical value '{val2}'). Rejected duplicate EBITDA Margin in favor of EBIT Margin.",
+                )
+
+    # Guard 2: EBITDA vs Adjusted EBITDA Duplicate Firewall
+    ebitda = m_map.get("EBITDA")
+    adj_ebitda = m_map.get("Adjusted EBITDA")
+    if ebitda and adj_ebitda:
+        val_eb = ebitda.get("final_value")
+        val_adj = adj_ebitda.get("final_value")
+        val_eb_clean = _normalize_val(val_eb)
+        val_adj_clean = _normalize_val(val_adj)
+        if val_eb_clean is not None and val_adj_clean is not None and val_eb_clean == val_adj_clean:
+            win_adj = adj_ebitda.get("winning_candidate") or {}
+            verbatim = (win_adj.get("verbatim_source_text", "") or "").lower()
+            adj_keywords = ["exceptional", "adjustment", "one-time", "pro-forma", "adjusted", "normalized", "extraordinary"]
+            if not any(kw in verbatim for kw in adj_keywords):
+                emit(f"[{scope_name}] Duplicate EBITDA/Adjusted EBITDA detected (EBITDA: {val_eb}, Adjusted EBITDA: {val_adj}). Applying Adjusted EBITDA Duplicate Firewall.")
+                adj_ebitda["final_value"] = None
+                adj_ebitda["winning_candidate"] = None
+                _append_audit_log(
+                    adj_ebitda,
+                    f"[REJECTED via Deterministic Adjusted EBITDA Duplicate Firewall]: Adjusted EBITDA equals unadjusted EBITDA ('{val_adj}') but verbatim text contains no adjustment keywords. Rejected duplicate Adjusted EBITDA.",
+                )
+
+    # Guard 3: Consolidated CARO Cash Loss Firewall
+    if scope_name == "Consolidated":
+        for m_target in ["Cash Loss", "Cash Loss Incurrence Status"]:
+            m_item = m_map.get(m_target)
+            if m_item and m_item.get("final_value") is not None:
+                win = m_item.get("winning_candidate") or {}
+                verbatim = (win.get("verbatim_source_text", "") or "").lower()
+                ref_log = (win.get("forensic_reasoning_log", "") or "").lower()
+                if any(kw in verbatim or kw in ref_log for kw in ["caro", "clause", "xvii"]):
+                    emit(f"[{scope_name}] Standalone CARO Cash Loss leaked into Consolidated for {m_target}. Applying CARO Firewall.")
+                    m_item["final_value"] = None
+                    m_item["winning_candidate"] = None
+                    _append_audit_log(
+                        m_item,
+                        "[REJECTED via Deterministic CARO Firewall]: Standalone CARO Clause (xvii) details are not applicable to Consolidated Financial Statements.",
+                    )
+
+    # Guard 4: EBIT / Adjusted EBIT Pre-Depreciation & EBITDA Duplicate Firewall
+    for target_name in ("EBIT", "Adjusted EBIT"):
+        item = m_map.get(target_name)
+        if item and item.get("final_value") is not None:
+            verbatim = (item.get("winning_candidate") or {}).get("verbatim_source_text", "") or ""
+            if _is_pre_depreciation_text(verbatim):
+                emit(f"[{scope_name}] Pre-depreciation verbatim leaked into {target_name} ({item.get('final_value')}). Applying Pre-Depreciation EBIT Firewall.")
+                item["final_value"] = None
+                item["winning_candidate"] = None
+                _append_audit_log(
+                    item,
+                    f"[REJECTED via Deterministic Pre-Depreciation EBIT Firewall]: '{target_name}' cannot be sourced from a pre-depreciation (EBITDA/PBDIT) line item.",
+                )
+
+    adj_ebit = m_map.get("Adjusted EBIT")
+    if ebitda and adj_ebit:
+        val_eb = ebitda.get("final_value")
+        val_adj = adj_ebit.get("final_value")
+        val_eb_clean = _normalize_val(val_eb)
+        val_adj_clean = _normalize_val(val_adj)
+        if val_eb_clean is not None and val_adj_clean is not None and val_eb_clean == val_adj_clean:
+            emit(f"[{scope_name}] Duplicate EBITDA/Adjusted EBIT detected (EBITDA: {val_eb}, Adjusted EBIT: {val_adj}). Applying Adjusted EBIT/EBITDA Duplicate Firewall.")
+            adj_ebit["final_value"] = None
+            adj_ebit["winning_candidate"] = None
+            _append_audit_log(
+                adj_ebit,
+                f"[REJECTED via Deterministic Adjusted EBIT/EBITDA Duplicate Firewall]: Adjusted EBIT (after D&A) cannot equal EBITDA ('{val_adj}', before D&A). Rejected duplicate Adjusted EBIT.",
+            )
+
+
 async def run_extraction(
     doc: DocPaths3,
     *,
@@ -610,76 +786,8 @@ async def run_extraction(
                 finalized_std.append(f_std)
                 std_coverage[mname] = (f_std.get("final_value") is not None)
 
-        # ── Deterministic Post-Processing Firewalls & Guards ─────────────────────
-        def _normalize_val(v):
-            if v is None:
-                return None
-            s = str(v).replace("%", "").replace(",", "").replace("₹", "").replace("Rs.", "").replace("Rs", "").strip().lower()
-            for word in ["crore", "crores", "cr", "lakh", "lakhs", "lac", "lacs", "million", "millions", "mn", "billion", "billions", "bn", "inr", "usd"]:
-                s = s.replace(word, "").strip()
-            try:
-                return float(s)
-            except ValueError:
-                return s
-
-        def _apply_post_processing_guards(metrics: list[dict], scope_name: str):
-            # Create a lookup map by metric target
-            m_map = {m["metric_target"]: m for m in metrics}
-            
-            # 1. EBIT Margin vs EBITDA Margin Guard
-            ebit_m = m_map.get("EBIT Margin")
-            ebitda_m = m_map.get("EBITDA Margin")
-            if ebit_m and ebitda_m:
-                val1 = ebit_m.get("final_value")
-                val2 = ebitda_m.get("final_value")
-                val1_clean = _normalize_val(val1)
-                val2_clean = _normalize_val(val2)
-                if val1_clean is not None and val2_clean is not None and val1_clean == val2_clean:
-                    emit(f"[{scope_name}] Duplicate Margin detected (EBIT Margin: {val1}, EBITDA Margin: {val2}). Applying EBIT/EBITDA Margin Guard.")
-                    ebitda_m["final_value"] = None
-                    ebitda_m["winning_candidate"] = None
-                    ebitda_m["rejection_audit_log"].append(
-                        f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: EBITDA Margin cannot equal EBIT Margin (identical value '{val2}'). Rejected duplicate EBITDA Margin in favor of EBIT Margin."
-                    )
-            
-            # 2. EBITDA vs Adjusted EBITDA Duplicate Firewall
-            ebitda = m_map.get("EBITDA")
-            adj_ebitda = m_map.get("Adjusted EBITDA")
-            if ebitda and adj_ebitda:
-                val_eb = ebitda.get("final_value")
-                val_adj = adj_ebitda.get("final_value")
-                val_eb_clean = _normalize_val(val_eb)
-                val_adj_clean = _normalize_val(val_adj)
-                if val_eb_clean is not None and val_adj_clean is not None and val_eb_clean == val_adj_clean:
-                    win_adj = adj_ebitda.get("winning_candidate") or {}
-                    verbatim = win_adj.get("verbatim_source_text", "").lower()
-                    adj_keywords = ["exceptional", "adjustment", "one-time", "pro-forma", "adjusted", "normalized", "extraordinary"]
-                    if not any(kw in verbatim for kw in adj_keywords):
-                        emit(f"[{scope_name}] Duplicate EBITDA/Adjusted EBITDA detected (EBITDA: {val_eb}, Adjusted EBITDA: {val_adj}). Applying Adjusted EBITDA Duplicate Firewall.")
-                        adj_ebitda["final_value"] = None
-                        adj_ebitda["winning_candidate"] = None
-                        adj_ebitda["rejection_audit_log"].append(
-                            f"[REJECTED via Deterministic Adjusted EBITDA Duplicate Firewall]: Adjusted EBITDA equals unadjusted EBITDA ('{val_adj}') but verbatim text contains no adjustment keywords. Rejected duplicate Adjusted EBITDA."
-                        )
-            
-            # 3. Consolidated CARO Cash Loss Firewall
-            if scope_name == "Consolidated":
-                for m_target in ["Cash Loss", "Cash Loss Incurrence Status"]:
-                    m_item = m_map.get(m_target)
-                    if m_item and m_item.get("final_value") is not None:
-                        win = m_item.get("winning_candidate") or {}
-                        verbatim = win.get("verbatim_source_text", "").lower()
-                        ref_log = win.get("forensic_reasoning_log", "").lower()
-                        if any(kw in verbatim or kw in ref_log for kw in ["caro", "clause", "xvii"]):
-                            emit(f"[{scope_name}] Standalone CARO Cash Loss leaked into Consolidated for {m_target}. Applying CARO Firewall.")
-                            m_item["final_value"] = None
-                            m_item["winning_candidate"] = None
-                            m_item["rejection_audit_log"].append(
-                                f"[REJECTED via Deterministic CARO Firewall]: Standalone CARO Clause (xvii) details are not applicable to Consolidated Financial Statements."
-                            )
-
-        _apply_post_processing_guards(finalized_cons, "Consolidated")
-        _apply_post_processing_guards(finalized_std, "Standalone")
+        _apply_post_processing_guards(finalized_cons, "Consolidated", emit=emit)
+        _apply_post_processing_guards(finalized_std, "Standalone", emit=emit)
 
         # Recalculate coverage cover dicts
         cons_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_cons}
@@ -711,6 +819,7 @@ async def run_extraction(
         totals = {
             "l0_prescreen": l0_prescreen,
             "l0_shortlisted_metrics": len(target_metrics_for_l1),
+            "l0_probabilities": {k: round(v, 4) for k, v in l0_res.probabilities.items()} if l0_res else {},
             "l2_mode": l2_mode,
             "metrics_total": len(METRIC_METADATA),
             "metrics_found_cons": sum(1 for v in cons_coverage.values() if v),
@@ -986,68 +1095,8 @@ async def run_extraction_from_uri(
                 ).model_dump()
             finalized_std.append(f_std)
 
-        def _normalize_val(v):
-            if v is None:
-                return None
-            s = str(v).replace("%", "").replace(",", "").replace("₹", "").replace("Rs.", "").replace("Rs", "").strip().lower()
-            for word in ["crore", "crores", "cr", "lakh", "lakhs", "lac", "lacs", "million", "millions", "mn", "billion", "billions", "bn", "inr", "usd"]:
-                s = s.replace(word, "").strip()
-            try:
-                return float(s)
-            except ValueError:
-                return s
-
-        def _apply_post_processing_guards(metrics: list[dict], scope_name: str):
-            m_map = {m["metric_target"]: m for m in metrics}
-            
-            ebit_m = m_map.get("EBIT Margin")
-            ebitda_m = m_map.get("EBITDA Margin")
-            if ebit_m and ebitda_m:
-                val1 = ebit_m.get("final_value")
-                val2 = ebitda_m.get("final_value")
-                val1_clean = _normalize_val(val1)
-                val2_clean = _normalize_val(val2)
-                if val1_clean is not None and val2_clean is not None and val1_clean == val2_clean:
-                    ebitda_m["final_value"] = None
-                    ebitda_m["winning_candidate"] = None
-                    ebitda_m["rejection_audit_log"].append(
-                        f"[REJECTED via Deterministic EBIT/EBITDA Margin Guard]: EBITDA Margin cannot equal EBIT Margin (identical value '{val2}'). Rejected duplicate EBITDA Margin in favor of EBIT Margin."
-                    )
-            
-            ebitda = m_map.get("EBITDA")
-            adj_ebitda = m_map.get("Adjusted EBITDA")
-            if ebitda and adj_ebitda:
-                val_eb = ebitda.get("final_value")
-                val_adj = adj_ebitda.get("final_value")
-                val_eb_clean = _normalize_val(val_eb)
-                val_adj_clean = _normalize_val(val_adj)
-                if val_eb_clean is not None and val_adj_clean is not None and val_eb_clean == val_adj_clean:
-                    win_adj = adj_ebitda.get("winning_candidate") or {}
-                    verbatim = win_adj.get("verbatim_source_text", "").lower()
-                    adj_keywords = ["exceptional", "adjustment", "one-time", "pro-forma", "adjusted", "normalized", "extraordinary"]
-                    if not any(kw in verbatim for kw in adj_keywords):
-                        adj_ebitda["final_value"] = None
-                        adj_ebitda["winning_candidate"] = None
-                        adj_ebitda["rejection_audit_log"].append(
-                            f"[REJECTED via Deterministic Adjusted EBITDA Duplicate Firewall]: Adjusted EBITDA equals unadjusted EBITDA ('{val_adj}') but verbatim text contains no adjustment keywords. Rejected duplicate Adjusted EBITDA."
-                        )
-            
-            if scope_name == "Consolidated":
-                for m_target in ["Cash Loss", "Cash Loss Incurrence Status"]:
-                    m_item = m_map.get(m_target)
-                    if m_item and m_item.get("final_value") is not None:
-                        win = m_item.get("winning_candidate") or {}
-                        verbatim = win.get("verbatim_source_text", "").lower()
-                        ref_log = win.get("forensic_reasoning_log", "").lower()
-                        if any(kw in verbatim or kw in ref_log for kw in ["caro", "clause", "xvii"]):
-                            m_item["final_value"] = None
-                            m_item["winning_candidate"] = None
-                            m_item["rejection_audit_log"].append(
-                                f"[REJECTED via Deterministic CARO Firewall]: Standalone CARO Clause (xvii) details are not applicable to Consolidated Financial Statements."
-                            )
-
-        _apply_post_processing_guards(finalized_cons, "Consolidated")
-        _apply_post_processing_guards(finalized_std, "Standalone")
+        _apply_post_processing_guards(finalized_cons, "Consolidated", emit=emit)
+        _apply_post_processing_guards(finalized_std, "Standalone", emit=emit)
 
         cons_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_cons}
         std_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_std}
