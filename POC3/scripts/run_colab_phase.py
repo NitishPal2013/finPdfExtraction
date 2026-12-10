@@ -556,6 +556,16 @@ async def run_phase(args: argparse.Namespace) -> None:
         except Exception:
             pass
 
+    def _is_billing_abort(err_s: str) -> bool:
+        low = err_s.lower()
+        return (
+            ("402" in low and "prepayment" in low)
+            or "monthly spending cap" in low
+            or "spending cap" in low
+            or "spend limit" in low
+            or "exceeded its monthly" in low
+        )
+
     async def preupload_producer() -> None:
         """Continuously pre-uploads upcoming PDFs (<=29.5 MB) to Gemini Files API so workers never wait on upload."""
         nonlocal abort_402
@@ -581,9 +591,9 @@ async def run_phase(args: argparse.Namespace) -> None:
                     )
             except Exception as e:
                 err_s = str(e)
-                if "402" in err_s and "prepayment" in err_s.lower():
+                if _is_billing_abort(err_s):
                     abort_402 = True
-                    print("[ABORT 402] AI Studio prepayment credits depleted during pre-upload — pausing cleanly!", flush=True)
+                    print(f"[ABORT BILLING/CAP] AI Studio credit/spend-cap limit hit during pre-upload ({err_s[:140]}) — pausing cleanly!", flush=True)
                     break
                 # Fall back to normal in-worker upload if pre-upload hiccupped
                 pre_file = None
@@ -714,10 +724,10 @@ async def run_phase(args: argparse.Namespace) -> None:
             except Exception as e:
                 err_str = repr(e) if not str(e) else str(e)
                 elapsed = round(time.time() - t0, 1)
-                if "402" in err_str and "prepayment" in err_str.lower():
+                if _is_billing_abort(err_str):
                     abort_402 = True
                     await ledger.mark(key, status="PENDING", attempts=max(0, attempts - 1), error=None)
-                    print("[ABORT 402] AI Studio prepayment credits depleted — pausing cleanly so you can top up and --resume!", flush=True)
+                    print(f"[ABORT BILLING/CAP] AI Studio credit/spend-cap limit hit ({err_str[:140]}) — pausing cleanly so you can adjust limits/credits and --resume!", flush=True)
                 elif not _is_non_retryable_pdf_error(err_str) and attempts < MAX_RETRIES_PER_PDF:
                     if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                         rate_cooldown_until = max(rate_cooldown_until, time.time() + 30.0)
