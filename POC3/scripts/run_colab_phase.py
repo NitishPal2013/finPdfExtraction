@@ -9,14 +9,15 @@ Built-in finalized 2-Layer Fixed Hybrid Architecture (no mode flags needed):
 
 In-Place Google Drive Directory Layout (`--dir <ROOT_DIR>`):
   <ROOT_DIR>/
-  ├── progress_log.json                       # Human-readable atomic JSON tracker (shows last completed company/year)
+  ├── LIVE_PROGRESS.txt                       # Live visual progress bar, throughput, ETA & recent completions
+  ├── progress_log.json                       # Human-readable atomic JSON tracker (client-safe, zero cost fields)
   ├── final_extractions_consolidated.xlsx     # Tier 3 Global Master (Phase 1 + Phase 2 seamlessly merged)
   ├── final_extractions_standalone.xlsx       # Tier 3 Global Master (Phase 1 + Phase 2 seamlessly merged)
   └── <Company Name>/
       ├── <Company Name>_Megasheet.xlsx       # Tier 2 Per-Company Megasheet
       ├── 13.pdf                              # Source PDF (filename = year -> FY13 / March 31, 2013)
       ├── 13_POC3.xlsx                        # Tier 1 Per-PDF Excel (saved right beside 13.pdf)
-      └── 13_POC3.json                        # Tier 1 Per-PDF JSON audit trail
+      └── 13_POC3.json                        # Tier 1 Per-PDF JSON audit trail (client-safe)
 
 Simple Usage:
   # Phase 1 (first 150 companies)
@@ -151,18 +152,72 @@ def discover_phase_pdfs(
 
 
 class ProgressLedger:
-    """Single human-readable, crash-safe JSON log stored at `<ROOT_DIR>/progress_log.json`."""
+    """Client-safe atomic tracker (`progress_log.json` + `LIVE_PROGRESS.txt`) + optional private cost log."""
 
-    def __init__(self, root_dir: Path):
-        self.root_dir = root_dir
-        self.path = root_dir / "progress_log.json"
+    def __init__(self, root_dir: Path, private_log_dir: Path | None = None):
+        self.root_dir = root_dir.resolve()
+        self.path = self.root_dir / "progress_log.json"
+        self.live_txt_path = self.root_dir / "LIVE_PROGRESS.txt"
         self._lock = asyncio.Lock()
+        self.session_started_at = time.time()
+        self.session_completed = 0
+
+        self.private_log_path: Path | None = None
+        if private_log_dir is not None:
+            cand = private_log_dir.resolve()
+            if not cand.is_relative_to(self.root_dir):
+                cand.mkdir(parents=True, exist_ok=True)
+                self.private_log_path = cand / "private_cost_log.json"
+
+        self._private_costs: dict[str, dict[str, Any]] = self._load_private_costs()
         self.state: dict[str, Any] = self._load_or_init()
+
+    def _load_private_costs(self) -> dict[str, dict[str, Any]]:
+        if self.private_log_path and self.private_log_path.exists():
+            try:
+                data = json.loads(self.private_log_path.read_text(encoding="utf-8"))
+                return dict(data.get("pdfs", {}))
+            except Exception:
+                return {}
+        return {}
+
+    def _flush_private_costs_atomic(self) -> None:
+        if self.private_log_path is None:
+            return
+        tot = sum(float(v.get("inr") or 0.0) for v in self._private_costs.values())
+        n = len(self._private_costs)
+        payload = {
+            "updated_at": _now_iso(),
+            "completed_count": n,
+            "total_api_spend_inr": round(tot, 2),
+            "avg_api_spend_inr": round(tot / n, 2) if n else 0.0,
+            "pdfs": self._private_costs,
+        }
+        tmp = self.private_log_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.private_log_path)
+
+    def _scrub_legacy_costs(self, state: dict[str, Any]) -> None:
+        summary = state.get("summary")
+        if isinstance(summary, dict):
+            for k in list(summary.keys()):
+                if any(tok in k.lower() for tok in ("cost", "inr", "usd")):
+                    summary.pop(k, None)
+        pdfs = state.get("pdfs")
+        if isinstance(pdfs, dict):
+            for entry in pdfs.values():
+                if isinstance(entry, dict):
+                    for k in list(entry.keys()):
+                        if any(tok in k.lower() for tok in ("cost", "inr", "usd")):
+                            entry.pop(k, None)
 
     def _load_or_init(self) -> dict[str, Any]:
         if self.path.exists():
             try:
-                return json.loads(self.path.read_text(encoding="utf-8"))
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                self._scrub_legacy_costs(loaded)
+                loaded.setdefault("recent_completed", [])
+                return loaded
             except Exception as e:
                 print(f"[WARNING] Corrupt progress_log.json ({e}); backing up and recreating...")
                 self.path.rename(self.path.with_suffix(".corrupt.bak"))
@@ -171,16 +226,25 @@ class ProgressLedger:
             "pipeline": "2-Layer Fixed Hybrid (L1 Flash-Lite 37 Metrics + L2 Hybrid Decisions/Flash + Deterministic Firewalls)",
             "updated_at": _now_iso(),
             "last_completed": None,
+            "recent_completed": [],
             "summary": {},
             "pdfs": {},
         }
+
+    def total_private_spend_inr(self) -> float:
+        return round(sum(float(v.get("inr") or 0.0) for v in self._private_costs.values()), 2)
 
     def _recompute_summary(self) -> None:
         pdfs = self.state["pdfs"]
         completed = [v for v in pdfs.values() if v.get("status") == "COMPLETED"]
         failed = [v for v in pdfs.values() if v.get("status") == "FAILED"]
         pending = [v for v in pdfs.values() if v.get("status") in ("PENDING", "PROCESSING")]
-        tot_inr = sum(float(v.get("cost_inr") or 0.0) for v in completed)
+
+        comp_statuses: dict[str, list[str]] = {}
+        for v in pdfs.values():
+            comp_statuses.setdefault(v["company"], []).append(v.get("status", "PENDING"))
+        companies_done = sum(1 for sts in comp_statuses.values() if sts and all(s == "COMPLETED" for s in sts))
+
         self.state["updated_at"] = _now_iso()
         self.state["summary"] = {
             "total_registered_pdfs": len(pdfs),
@@ -188,11 +252,86 @@ class ProgressLedger:
             "pending": len(pending),
             "failed": len(failed),
             "progress_pct": round(len(completed) / len(pdfs) * 100, 2) if pdfs else 0.0,
-            "total_cost_inr": round(tot_inr, 2),
-            "avg_cost_inr": round(tot_inr / len(completed), 2) if completed else 0.0,
+            "companies_completed": companies_done,
+            "companies_total": len(comp_statuses),
         }
 
+    def _write_live_progress_atomic(self) -> None:
+        s = self.state["summary"]
+        total = s.get("total_registered_pdfs", 0)
+        done = s.get("completed", 0)
+        pending = s.get("pending", 0)
+        failed = s.get("failed", 0)
+        pct = s.get("progress_pct", 0.0)
+        c_done = s.get("companies_completed", 0)
+        c_tot = s.get("companies_total", 0)
+
+        bar_w = 30
+        filled = int(round(bar_w * (done / total))) if total else 0
+        bar = "█" * filled + "░" * (bar_w - filled)
+
+        if pending == 0 and total > 0:
+            rate_str = "Completed!"
+            eta_str = "0h 00m"
+        elif self.session_completed > 0:
+            elapsed_s = max(1.0, time.time() - self.session_started_at)
+            rate_hr = (self.session_completed / elapsed_s) * 3600.0
+            eta_hrs = pending / rate_hr if rate_hr > 0 else 0.0
+            eta_h = int(eta_hrs)
+            eta_m = int(round((eta_hrs - eta_h) * 60))
+            if eta_m >= 60:
+                eta_h += 1
+                eta_m = 0
+            rate_str = f"{rate_hr:.1f} PDFs/hr"
+            eta_str = f"{eta_h}h {eta_m:02d}m"
+        else:
+            rate_str = "Warming up..."
+            eta_str = "Calculating..."
+
+        last_done = self.state.get("last_completed")
+        last_line = (
+            f"{last_done['company']} ({last_done['fy']}) at {last_done['at']}"
+            if last_done
+            else "None yet"
+        )
+
+        lines = [
+            "=" * 68,
+            "POC3 FINANCIAL EXTRACTION — LIVE PROGRESS",
+            "=" * 68,
+            f"Updated (UTC) : {self.state['updated_at']}",
+            f"Progress      : [{bar}] {done} / {total} ({pct:.2f}%)",
+            f"Status Counts : Completed={done} | Pending={pending} | Failed={failed}",
+            f"Companies     : {c_done} / {c_tot} fully completed",
+            f"Throughput    : {rate_str} | Est. Remaining: {eta_str}",
+            f"Last Completed: {last_line}",
+            "",
+            "Recent Completed (Last 10):",
+        ]
+        recent = self.state.get("recent_completed") or []
+        if recent:
+            for item in recent:
+                lines.append(f"  - {item['company']} ({item['fy']}) | {item.get('elapsed_s', 0.0):.1f}s | {item['at']}")
+        else:
+            lines.append("  (none in log yet)")
+
+        failed_entries = [v for v in self.state["pdfs"].values() if v.get("status") == "FAILED"]
+        if failed_entries:
+            lines.append("")
+            lines.append(f"Failed PDFs ({len(failed_entries)} total, showing up to 20):")
+            for fv in failed_entries[:20]:
+                lines.append(f"  - {fv['company']} ({fv['fy_short']}): {str(fv.get('error') or '')[:100]}")
+
+        lines.append("=" * 68)
+        tmp_txt = self.root_dir / "LIVE_PROGRESS.txt.tmp"
+        with open(tmp_txt, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_txt, self.live_txt_path)
+
     def _flush_atomic(self) -> None:
+        self._scrub_legacy_costs(self.state)
         self._recompute_summary()
         tmp = self.path.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -200,6 +339,7 @@ class ProgressLedger:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        self._write_live_progress_atomic()
 
     def sync_tasks(self, tasks: list[dict[str, str]]) -> None:
         pdfs = self.state["pdfs"]
@@ -218,7 +358,6 @@ class ProgressLedger:
                     "output_json": t["output_json"],
                     "status": "PENDING",
                     "attempts": 0,
-                    "cost_inr": 0.0,
                     "elapsed_s": 0.0,
                     "cons_found": 0,
                     "std_found": 0,
@@ -241,18 +380,42 @@ class ProgressLedger:
 
         self._flush_atomic()
 
-    async def mark(self, key: str, *, set_last_completed: bool = False, **fields: Any) -> dict[str, Any]:
+    async def mark(
+        self,
+        key: str,
+        *,
+        set_last_completed: bool = False,
+        private_cost_inr: float | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
         async with self._lock:
             entry = self.state["pdfs"][key]
+            for k in list(fields.keys()):
+                if any(tok in k.lower() for tok in ("cost", "inr", "usd")):
+                    fields.pop(k, None)
             entry.update(fields)
             entry["updated_at"] = _now_iso()
+            if private_cost_inr is not None:
+                self._private_costs[key] = {"inr": round(float(private_cost_inr), 2), "at": entry["updated_at"]}
+                self._flush_private_costs_atomic()
             if set_last_completed:
-                self.state["last_completed"] = {
+                self.session_completed += 1
+                item_meta = {
                     "company": entry["company"],
                     "fy": entry["fy_short"],
                     "pdf": key,
+                    "elapsed_s": entry.get("elapsed_s", 0.0),
                     "at": entry["updated_at"],
                 }
+                self.state["last_completed"] = {
+                    "company": item_meta["company"],
+                    "fy": item_meta["fy"],
+                    "pdf": key,
+                    "at": item_meta["at"],
+                }
+                recent = self.state.setdefault("recent_completed", [])
+                recent.insert(0, item_meta)
+                self.state["recent_completed"] = recent[:10]
             self._flush_atomic()
             return dict(self.state["summary"])
 
@@ -260,7 +423,7 @@ class ProgressLedger:
         return [
             (v["fy_short"], Path(v["output_xlsx"]))
             for v in self.state["pdfs"].values()
-            if v.get("company") == company and v.get("status") == "COMPLETED"
+            if v.get("company") == company and v.get("status") == "COMPLETED" and Path(v["output_xlsx"]).exists()
         ]
 
     def is_company_complete(self, company: str) -> bool:
@@ -276,6 +439,48 @@ class ProgressLedger:
         ]
 
 
+def _sanitize_totals_for_client(totals: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal API cost / currency fields before writing JSON files inside shared Drive folders."""
+    return {
+        k: v
+        for k, v in (totals or {}).items()
+        if not any(tok in k.lower() for tok in ("cost", "inr", "usd"))
+    }
+
+
+def resolve_private_log_dir(root_dir: Path, raw_dir: str | None) -> Path | None:
+    """Resolve private cost log directory ONLY if it sits strictly outside `root_dir`."""
+    cand: Path | None = None
+    if raw_dir:
+        cand = Path(raw_dir).resolve()
+    elif Path("/content/drive/MyDrive").is_dir():
+        cand = Path("/content/drive/MyDrive/POC3_Private_Cost_Log").resolve()
+    if cand is None or cand.is_relative_to(root_dir.resolve()):
+        return None
+    return cand
+
+
+def _ensure_missing_megasheets(ledger: ProgressLedger, root_dir: Path, built_companies: set[str]) -> int:
+    """Rebuild Tier 2 Megasheets for any 100%-completed company whose Megasheet is missing (e.g., crash right before build)."""
+    rebuilt = 0
+    companies = sorted({v["company"] for v in ledger.state["pdfs"].values()})
+    for comp in companies:
+        if not ledger.is_company_complete(comp):
+            continue
+        mega_path = root_dir / comp / f"{comp}_Megasheet.xlsx"
+        if mega_path.exists():
+            built_companies.add(comp)
+            continue
+        if comp not in built_companies:
+            completed_files = ledger.get_company_completed(comp)
+            if completed_files:
+                build_company_megasheet(comp, completed_files, mega_path)
+                built_companies.add(comp)
+                rebuilt += 1
+                print(f"    -> [Resume Check] Built missing Tier 2 Megasheet: {comp}/{mega_path.name}", flush=True)
+    return rebuilt
+
+
 async def run_phase(args: argparse.Namespace) -> None:
     root_dir = Path(args.dir).resolve()
     if not root_dir.is_dir():
@@ -287,8 +492,11 @@ async def run_phase(args: argparse.Namespace) -> None:
         print(f"No PDFs found for Phase {args.phase} under {root_dir}.")
         return
 
-    ledger = ProgressLedger(root_dir)
+    private_log_dir = resolve_private_log_dir(root_dir, getattr(args, "private_log_dir", None))
+    ledger = ProgressLedger(root_dir, private_log_dir=private_log_dir)
     ledger.sync_tasks(tasks)
+    built_companies: set[str] = set()
+    _ensure_missing_megasheets(ledger, root_dir, built_companies)
 
     # Filter queue for this phase
     queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
@@ -309,7 +517,8 @@ async def run_phase(args: argparse.Namespace) -> None:
     print("=" * 76)
     print(f"POC3 SCALE RUNNER  |  Phase {args.phase}  |  2-Layer Fixed Hybrid (L1 37 Metrics + Hybrid L2)")
     print(f"Root Dir:    {root_dir}")
-    print(f"Progress:    {ledger.path.name}")
+    print(f"Progress:    {ledger.path.name} + {ledger.live_txt_path.name}")
+    print(f"PrivateLog:  {ledger.private_log_path if ledger.private_log_path else 'Console-only (outside shared Drive)'}")
     print(f"Companies:   {len(companies)} in Phase {args.phase} | PDFs: {len(tasks)} total ({phase_done} done, {queue.qsize()} to run, {phase_failed} skipped-failed)")
     if last_done:
         print(f"Last Saved:  {last_done['company']} ({last_done['fy']}) at {last_done['at']}")
@@ -326,7 +535,6 @@ async def run_phase(args: argparse.Namespace) -> None:
     rate_cooldown_until = 0.0
     abort_402 = False
     completed_since_merge = 0
-    built_companies: set[str] = set()
 
     # Free Gemini Files API Pre-Upload Producer Buffer (keeps next `workers + 2` PDFs uploaded & ACTIVE)
     ready_queue: asyncio.Queue[tuple[dict[str, str], Any | None] | None] = asyncio.Queue(
@@ -454,7 +662,7 @@ async def run_phase(args: argparse.Namespace) -> None:
                             "company": result.company_display,
                             "fy_year": result.fy_year,
                             "model": result.model,
-                            "totals": result.totals,
+                            "totals": _sanitize_totals_for_client(result.totals),
                             "finalized_consolidated_metrics": result.finalized_consolidated_metrics,
                             "finalized_standalone_metrics": result.finalized_standalone_metrics,
                             "harvested_candidates": result.harvested_candidates,
@@ -467,11 +675,12 @@ async def run_phase(args: argparse.Namespace) -> None:
 
                 elapsed = round(time.time() - t0, 1)
                 tot = result.totals
+                pdf_cost_inr = float(tot.get("total_cost_inr", 0.0) or 0.0)
                 summary = await ledger.mark(
                     key,
                     set_last_completed=True,
+                    private_cost_inr=pdf_cost_inr,
                     status="COMPLETED",
-                    cost_inr=tot.get("total_cost_inr", 0.0),
                     elapsed_s=elapsed,
                     cons_found=tot.get("metrics_found_cons", 0),
                     std_found=tot.get("metrics_found_std", 0),
@@ -482,8 +691,8 @@ async def run_phase(args: argparse.Namespace) -> None:
                     f"[W{wid}] OK  {t['company']} ({t['fy_short']}) | "
                     f"Cons={tot.get('metrics_found_cons', 0)} Std={tot.get('metrics_found_std', 0)} | "
                     f"L2Esc={tot.get('l2_escalated_slots', 0)} | "
-                    f"₹{tot.get('total_cost_inr', 0.0):.2f} | {elapsed:.1f}s | "
-                    f"TotalSpend=₹{summary['total_cost_inr']:,.2f}",
+                    f"₹{pdf_cost_inr:.2f} | {elapsed:.1f}s | "
+                    f"SessionSpend=₹{ledger.total_private_spend_inr():,.2f}",
                     flush=True,
                 )
 
@@ -546,7 +755,8 @@ async def run_phase(args: argparse.Namespace) -> None:
             await asyncio.to_thread(_delete_file_safe_sync, leftover[1])
         ready_queue.task_done()
 
-    # Final Global Master Sheet refresh (Phase 1 + Phase 2 combined!)
+    # Ensure any completed company missing its Tier 2 Megasheet gets built + refresh Tier 3 Global Masters
+    _ensure_missing_megasheets(ledger, root_dir, built_companies)
     print("\nRefreshing Global Master Sheets (all completed PDFs across phases)...", flush=True)
     c_p, s_p = build_global_master_sheets(ledger.get_all_completed_global(), root_dir)
     fs = ledger.state["summary"]
@@ -554,7 +764,8 @@ async def run_phase(args: argparse.Namespace) -> None:
     print(f"PHASE {args.phase} RUN FINISHED")
     print(f"  Completed:     {fs['completed']} / {fs['total_registered_pdfs']} ({fs['progress_pct']}%)")
     print(f"  Failed:        {fs['failed']}")
-    print(f"  Total Spend:   ₹{fs['total_cost_inr']:,.2f} (Avg ₹{fs['avg_cost_inr']:.2f}/PDF)")
+    print(f"  Session Spend: ₹{ledger.total_private_spend_inr():,.2f} (private console/log only)")
+    print(f"  Live Progress: {ledger.live_txt_path}")
     print(f"  Progress Log:  {ledger.path}")
     print(f"  Master Cons:   {c_p}")
     print(f"  Master Std:    {s_p}")
@@ -569,6 +780,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retry-failed", action="store_true", help="Retry PDFs previously marked FAILED")
     parser.add_argument("--phase-1-companies", type=int, default=150, help="Company split between Phase 1 and Phase 2 (default: 150)")
     parser.add_argument("--workers", type=int, default=4, help="Parallel PDFs at once (default: 4)")
+    parser.add_argument("--private-log-dir", default="", help="Optional private folder OUTSIDE --dir for private API spend ledger")
     return parser.parse_args()
 
 
