@@ -707,6 +707,7 @@ async def run_extraction(
         cons_coverage: dict[str, bool] = {}
         std_coverage: dict[str, bool] = {}
 
+        use_flash_l2_fallback = False
         if l2_mode in ("decisions", "hybrid"):
             from POC3.core.decisions_l2 import run_decisions_layer2
 
@@ -716,45 +717,57 @@ async def run_extraction(
                 if len(uploaded_files) == 1 and len(actual_pdf_paths) == 1
                 else None
             )
-            decisions_res = await run_decisions_layer2(
-                pdf_path=doc.pdf_path,
-                harvested_candidates=harvested_candidates,
-                fy_year=doc.fy_year,
-                file_uri=reusable_uri,
-                confidence_threshold=decisions_confidence_threshold,
-                emit=emit,
-            )
-            finalized_cons = decisions_res.finalized_consolidated
-            finalized_std = decisions_res.finalized_standalone
+            try:
+                decisions_res = await run_decisions_layer2(
+                    pdf_path=doc.pdf_path,
+                    harvested_candidates=harvested_candidates,
+                    fy_year=doc.fy_year,
+                    file_uri=reusable_uri,
+                    confidence_threshold=decisions_confidence_threshold,
+                    emit=emit,
+                )
+            except Exception as dec_err:
+                err_s = str(dec_err)
+                if l2_mode == "hybrid" and "HTTP 400" in err_s and "402" not in err_s:
+                    emit(f"[Hybrid-L2 WARNING] Decisions API HTTP 400 ({err_s[:160]}); falling back to Flash-Lite L2 cleanly.")
+                    decisions_res = None
+                    use_flash_l2_fallback = True
+                else:
+                    raise
 
-            # Hybrid mode: selectively escalate ONLY low-confidence slots to Flash-Lite L2
-            if l2_mode == "hybrid" and decisions_res.low_confidence_slots:
-                metric_by_name = {m["name"]: m for m in METRIC_METADATA}
-                esc_tasks = []
-                for mname, target_scope in decisions_res.low_confidence_slots:
-                    # Pass ALL harvested candidates to escalated Layer 2 so mis-tagged L1 candidates aren't hidden.
-                    cands = harvested_candidates.get(mname, [])
-                    if cands and mname in metric_by_name:
-                        esc_tasks.append(_finalize_one_metric(
-                            metric=metric_by_name[mname],
-                            candidates=cands,
-                            client=async_client,
-                            model=model,
-                            cache_name=cache_name,
-                            semaphore=semaphore,
-                            emit=emit,
-                            target_scope=target_scope,
-                            fallback_contents=content_to_cache,
-                            system_instruction=system_instruction,
-                        ))
-                if esc_tasks:
-                    emit(f"[Hybrid-L2] Escalating {len(esc_tasks)} low-confidence slot(s) to Flash-Lite L2...")
-                    l2_results = await asyncio.gather(*esc_tasks)
-                    esc_cons = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Consolidated"}
-                    esc_std = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Standalone"}
-                    finalized_cons = [esc_cons.get(m["metric_target"], m) for m in finalized_cons]
-                    finalized_std = [esc_std.get(m["metric_target"], m) for m in finalized_std]
-        else:
+            if not use_flash_l2_fallback and decisions_res is not None:
+                finalized_cons = decisions_res.finalized_consolidated
+                finalized_std = decisions_res.finalized_standalone
+
+                # Hybrid mode: selectively escalate ONLY low-confidence slots to Flash-Lite L2
+                if l2_mode == "hybrid" and decisions_res.low_confidence_slots:
+                    metric_by_name = {m["name"]: m for m in METRIC_METADATA}
+                    esc_tasks = []
+                    for mname, target_scope in decisions_res.low_confidence_slots:
+                        # Pass ALL harvested candidates to escalated Layer 2 so mis-tagged L1 candidates aren't hidden.
+                        cands = harvested_candidates.get(mname, [])
+                        if cands and mname in metric_by_name:
+                            esc_tasks.append(_finalize_one_metric(
+                                metric=metric_by_name[mname],
+                                candidates=cands,
+                                client=async_client,
+                                model=model,
+                                cache_name=cache_name,
+                                semaphore=semaphore,
+                                emit=emit,
+                                target_scope=target_scope,
+                                fallback_contents=content_to_cache,
+                                system_instruction=system_instruction,
+                            ))
+                    if esc_tasks:
+                        emit(f"[Hybrid-L2] Escalating {len(esc_tasks)} low-confidence slot(s) to Flash-Lite L2...")
+                        l2_results = await asyncio.gather(*esc_tasks)
+                        esc_cons = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Consolidated"}
+                        esc_std = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Standalone"}
+                        finalized_cons = [esc_cons.get(m["metric_target"], m) for m in finalized_cons]
+                        finalized_std = [esc_std.get(m["metric_target"], m) for m in finalized_std]
+
+        if l2_mode not in ("decisions", "hybrid") or use_flash_l2_fallback:
             l2_tasks = []
             for m in METRIC_METADATA:
                 mname = m["name"]
