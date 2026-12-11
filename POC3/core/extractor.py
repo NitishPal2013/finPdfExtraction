@@ -76,6 +76,9 @@ def _is_retryable(exc: BaseException) -> bool:
         return True
     if isinstance(exc, gerrors.ClientError):
         status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        low = str(exc).lower()
+        if "spending cap" in low or "exceeded its monthly" in low:
+            return False
         return status == 429
     return False
 
@@ -199,8 +202,11 @@ async def _call_with_retry(
         t0 = time.time()
         # emit(f"[{label}] starting LLM call (attempt {attempt}) at {time.strftime('%X')}")
         try:
-            response = await client.models.generate_content(
-                model=model, contents=contents, config=config,
+            response = await asyncio.wait_for(
+                client.models.generate_content(
+                    model=model, contents=contents, config=config,
+                ),
+                timeout=180.0,
             )
             raw_text = getattr(response, "text", None) or ""
             parsed, usage = parse_fn(response)

@@ -12,10 +12,22 @@ from pathlib import Path
 from typing import Any
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from POC3.core.metrics import METRIC_METADATA
+
+
+def _sanitize_cell(v: Any) -> Any:
+    """Strip XML-illegal ASCII control chars (e.g. \\x00, \\x02, \\x0b) that crash openpyxl."""
+    if isinstance(v, str):
+        return ILLEGAL_CHARACTERS_RE.sub("", v)
+    return v
+
+
+def _sanitize_row(row: list[Any]) -> list[Any]:
+    return [_sanitize_cell(v) for v in row]
 
 
 HEADER_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
@@ -90,7 +102,7 @@ def _populate_disclosures_sheet(ws, metrics_list: list[dict], title: str) -> Non
             audit_str,
             win.get("verbatim_source_text", "") if win else "",
         ]
-        ws.append(row)
+        ws.append(_sanitize_row(row))
         row_idx = ws.max_row
         for col_idx in range(1, len(row) + 1):
             c = ws.cell(row=row_idx, column=col_idx)
@@ -132,7 +144,7 @@ def export_to_excel(result: Any, output_path: Path | str) -> None:
     for metric_name, cand_list in harvested.items():
         if not cand_list:
             row = [metric_name, "NO CANDIDATES FOUND", "", "", "", "", "", "", "", "", "", ""]
-            ws3.append(row)
+            ws3.append(_sanitize_row(row))
             continue
         for cand in cand_list:
             row = [
@@ -149,7 +161,7 @@ def export_to_excel(result: Any, output_path: Path | str) -> None:
                 cand.get("verbatim_source_text", ""),
                 cand.get("forensic_reasoning_log", ""),
             ]
-            ws3.append(row)
+            ws3.append(_sanitize_row(row))
             row_idx = ws3.max_row
             for col_idx in range(1, len(row) + 1):
                 c = ws3.cell(row=row_idx, column=col_idx)
@@ -200,7 +212,7 @@ def export_to_excel(result: Any, output_path: Path | str) -> None:
             disp_std = "REJECTED ALL"
 
         row = [mname, "YES" if disc_cons else "NO", disp_cons, "YES" if disc_std else "NO", disp_std, cand_count]
-        ws4.append(row)
+        ws4.append(_sanitize_row(row))
         row_idx = ws4.max_row
         for col_idx in range(1, len(row) + 1):
             c = ws4.cell(row=row_idx, column=col_idx)
