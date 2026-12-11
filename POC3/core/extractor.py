@@ -197,29 +197,50 @@ async def _call_with_retry(
     emit: Callable[[str], None],
 ) -> tuple[Any, dict, int, str]:
     attempt = 0
+    validation_failures = 0
+    network_failures = 0
+    call_config = config
     while True:
         attempt += 1
         t0 = time.time()
-        # emit(f"[{label}] starting LLM call (attempt {attempt}) at {time.strftime('%X')}")
         try:
             response = await asyncio.wait_for(
                 client.models.generate_content(
-                    model=model, contents=contents, config=config,
+                    model=model, contents=contents, config=call_config,
                 ),
                 timeout=180.0,
             )
             raw_text = getattr(response, "text", None) or ""
             parsed, usage = parse_fn(response)
-            # emit(f"[{label}] finished LLM call (attempt {attempt}) successfully in {time.time() - t0:.1f}s")
             return parsed, usage, attempt, raw_text
         except Exception as e:
             elapsed = time.time() - t0
             err_type = type(e).__name__
             err_msg = (str(e) or repr(e))[:300]
+            low = err_msg.lower()
+            # Never swallow billing / spend-cap aborts inside per-metric handlers
+            if ("402" in low and "prepayment" in low) or "spending cap" in low or "exceeded its monthly" in low:
+                raise
             if not _is_retryable(e):
                 msg = f"[{label}] non-retryable {err_type}: {err_msg}"
                 emit(msg)
                 raise NonRetryablePOC3Failure(msg) from e
+            if isinstance(e, _ResponseValidationError):
+                validation_failures += 1
+                if validation_failures >= 3:
+                    msg = f"[{label}] exhausted {validation_failures} validation retries ({err_msg}); skipping metric cleanly."
+                    emit(msg)
+                    raise NonRetryablePOC3Failure(msg) from e
+                # Perturb temperature & seed on validation retry to break out of deterministic empty/malformed responses
+                call_config = config.model_copy(
+                    update={"temperature": round(0.2 * validation_failures, 2), "seed": 42 + validation_failures * 101}
+                )
+            else:
+                network_failures += 1
+                if network_failures >= 6:
+                    msg = f"[{label}] exhausted {network_failures} network/rate-limit retries ({err_type}: {err_msg})."
+                    emit(msg)
+                    raise NonRetryablePOC3Failure(msg) from e
             wait = _backoff_seconds(attempt)
             emit(f"[{label}] attempt {attempt} failed in {elapsed:.1f}s ({err_type}: {err_msg[:160]}); retry in {wait:.1f}s")
             await asyncio.sleep(wait)
@@ -341,7 +362,7 @@ async def _finalize_one_metric(
                 winning_candidate=None,
                 rejection_audit_log=["[LAYER 2 ERROR]: Finalization call failed."]
             ).model_dump()
-            return {"metric": metric["name"], "status": "error", "finalized": default_res, "usage": {}}
+            return {"metric": metric["name"], "status": "error", "finalized": default_res, "usage": {}, "target_scope": target_scope}
 
     elapsed = time.time() - t_acq
     val = finalized.get("final_value")
