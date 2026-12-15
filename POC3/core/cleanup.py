@@ -81,15 +81,20 @@ def _cand_from_harvested_on_page(
     page: int,
     scope_name: str,
     require_non_pbt: bool = False,
+    reject_margin_pct: bool = False,
 ) -> dict | None:
     """Pick the matching harvested candidate on `page`, preferring exact `entity_context`."""
     matches = []
     for c in cands:
         if c.get("page_number") != page:
             continue
-        if _parse_num(c.get("current_year_value")) is None:
+        raw_val = str(c.get("current_year_value") or "")
+        if _parse_num(raw_val) is None:
             continue
-        if require_non_pbt and _is_statutory_pbt_verbatim(c.get("verbatim_source_text", "") or ""):
+        verb = c.get("verbatim_source_text", "") or ""
+        if require_non_pbt and _is_statutory_pbt_verbatim(verb):
+            continue
+        if reject_margin_pct and ("%" in raw_val or "%" in verb or re.search(r"\bmargin\b", verb, re.I)):
             continue
         matches.append(c)
     if not matches:
@@ -146,7 +151,11 @@ def apply_pure_json_post_cleanup(
                 if m_pg:
                     acc_pg = int(m_pg.group(1))
                     cand = _cand_from_harvested_on_page(
-                        harvested.get(mname, []), acc_pg, scope_name, require_non_pbt=True
+                        harvested.get(mname, []),
+                        acc_pg,
+                        scope_name,
+                        require_non_pbt=True,
+                        reject_margin_pct=True,
                     )
                     if cand is not None:
                         item["final_value"] = str(cand["current_year_value"])

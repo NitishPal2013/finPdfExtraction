@@ -153,10 +153,15 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
         if _extract_fy_short(fy_short) in _CARO_2016_YEARS and "cash loss" not in verb.lower():
             return "REJECTED", None, f"{fy_short} is CARO 2016 without literal 'cash loss' verbatim"
 
-    # Enforce statutory PBT, non-bank PPOP, and per-share Cash EPS guards
+    # Enforce statutory PBT, EBIT-in-EBITDA, non-bank PPOP, and per-share Cash EPS guards
     if "Margin" not in metric and metric in ("EBIT", "EBITDA", "Adjusted EBIT", "Adjusted EBITDA"):
         if _is_statutory_pbt_verbatim(verb):
             return "REJECTED", None, f"statutory PBT rejected for {metric}: {verb[:70]!r}"
+
+    if metric in ("EBITDA", "Adjusted EBITDA"):
+        has_ebitda_cue = bool(re.search(r"\b(ebitda|ebidta|pbitda|pbdit|depreciation|amorti[sz]ation)\b", f"{verb} {sec}", re.I))
+        if not has_ebitda_cue and (re.search(r"\boperating\s+profit\b", f"{verb} {sec}", re.I) or "ebit-level" in meta_lower):
+            return "REJECTED", None, f"EBIT-level Operating Profit lacks EBITDA/D&A cue: {verb[:70]!r}"
 
     if metric == "PPOP" and not _PPOP_KW_RE.search(f"{verb} {sec}"):
         return "REJECTED", None, f"non-bank PPOP lacks Pre-Provision wording: {verb[:70]!r}"
