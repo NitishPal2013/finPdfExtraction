@@ -142,10 +142,14 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     sproof = str(rec.get("scope_conviction_proof") or "").strip()
     meta_lower = f"{notes}\n{sec}\n{sproof}".lower()
 
-    # Enforce whole-company rule (never accept segment/geography-only figures in Consolidated)
+    # Enforce whole-company rule (never accept segment/geography/subsidiary-only figures in Consolidated)
     if scope == "Consolidated" and any(cue in meta_lower for cue in _SEGMENT_REJECT_CUES):
         if "company-level" not in meta_lower:
             return "REJECTED", None, f"segment/sub-business metric rejected for Consolidated ({metric})"
+    if metric == "Pre-sales" and scope == "Consolidated" and (
+        "highest ever in the history of gpl" in f"{verb} {notes}".lower() or "(gpl)" in sec.lower()
+    ):
+        return "REJECTED", None, f"subsidiary-only (GPL) Pre-sales rejected for {company} Consolidated"
 
     # Enforce CARO scope + CARO 2016 FY16-FY20 guard
     if metric in ("Cash Loss", "Cash Loss Incurrence Status"):
@@ -314,6 +318,36 @@ def main() -> None:
                 "verified_value": rec.get("verified_value"),
                 "reason": reason,
             })
+
+    # Cross-record scale check: reject generic "Operating Profit" EBIT if accepted EBITDA in same scope equals EBIT * 10/100/1 (Lakhs<->Millions/Crores duplicate)
+    ebitda_by_key: dict[tuple[str, str, str], str] = {
+        (norm["company"], norm["fy_short"], norm["scope"]): norm["verified_value"]
+        for _, norm in accepted
+        if norm["metric_target"] == "EBITDA"
+    }
+    filtered_accepted: list[tuple[str, dict[str, Any]]] = []
+    for src_file, norm in accepted:
+        if norm["metric_target"] == "EBIT" and not re.search(r"\b(ebit|pbit|after\s+depreciation)\b", norm["verbatim_source_text"], re.I):
+            eb_v = ebitda_by_key.get((norm["company"], norm["fy_short"], norm["scope"]))
+            if eb_v is not None:
+                from POC3.core.cleanup import _parse_num
+                n_ebit, n_ebitda = _parse_num(norm["verified_value"]), _parse_num(eb_v)
+                if n_ebit and n_ebitda and any(
+                    abs(n_ebit * factor - n_ebitda) / max(abs(n_ebitda), 1e-9) <= 0.002
+                    for factor in (1.0, 10.0, 0.1, 100.0, 0.01)
+                ):
+                    rejected.append({
+                        "source_file": src_file,
+                        "company": norm["company"],
+                        "fy_short": norm["fy_short"],
+                        "scope": norm["scope"],
+                        "metric_target": norm["metric_target"],
+                        "verified_value": norm["verified_value"],
+                        "reason": f"Operating Profit EBIT ({norm['verified_value']}) duplicates scaled EBITDA ({eb_v})",
+                    })
+                    continue
+        filtered_accepted.append((src_file, norm))
+    accepted = filtered_accepted
 
     print(f"[Agent Patches] Loaded {len(raw_records)} records from {patches_dir}", flush=True)
     print(f"  ACCEPTED     : {len(accepted)}", flush=True)
