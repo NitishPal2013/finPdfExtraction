@@ -32,6 +32,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_PROJECT_ROOT))
 
+from POC3.core.cleanup import _is_statutory_pbt_verbatim
 from POC3.core.gemini_client import make_async_client, make_sync_client
 from POC3.core.metrics import METRIC_METADATA, MetricDef
 from POC3.core.models import CandidateListResponse, FinalizedMetricPOC3, CandidateMetricPOC3
@@ -432,16 +433,6 @@ def _has_explicit_ebit_cue(text: str) -> bool:
     if not text:
         return False
     return bool(_EXPLICIT_EBIT_CUE_RE.search(text)) or bool(_POST_DEP_RE.search(text))
-
-
-def _is_statutory_pbt_verbatim(text: str) -> bool:
-    """Return True if verbatim text represents statutory Profit Before Tax (PBT) rather than EBIT/EBITDA."""
-    if not text:
-        return False
-    low = text.lower()
-    pbt_trigger = ("before exceptional" in low or "before tax" in low or "profit before tax" in low)
-    addbacks = ("depreciation", "interest", "finance", "amortisation", "amortization")
-    return pbt_trigger and not any(ab in low for ab in addbacks)
 
 
 def _append_audit_log(item: dict, entry: str) -> None:
