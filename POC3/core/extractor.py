@@ -32,7 +32,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_PROJECT_ROOT))
 
-from POC3.core.cleanup import _is_statutory_pbt_verbatim
+from POC3.core.cleanup import _is_statutory_pbt_verbatim, apply_pure_json_post_cleanup
 from POC3.core.gemini_client import make_async_client, make_sync_client
 from POC3.core.metrics import METRIC_METADATA, MetricDef
 from POC3.core.models import CandidateListResponse, FinalizedMetricPOC3, CandidateMetricPOC3
@@ -366,23 +366,14 @@ async def _finalize_one_metric(
             return {"metric": metric["name"], "status": "error", "finalized": default_res, "usage": {}, "target_scope": target_scope}
 
     elapsed = time.time() - t_acq
-    val = finalized.get("final_value")
-    win = finalized.get("winning_candidate")
-
-    # Deterministic PBT vs. EBIT/EBITDA safety net check (applies across ALL source types):
-    if val is not None and win is not None:
-        metric_name = metric["name"]
-        verbatim = win.get("verbatim_source_text", "") or ""
-        if "Margin" not in metric_name and any(m_type in metric_name for m_type in ["EBIT", "EBITDA"]):
-            if _is_statutory_pbt_verbatim(verbatim):
-                emit(f"[{label}] Deterministic rejection triggered: candidate verbatim '{win.get('verbatim_source_text')}' is statutory PBT, NOT {metric_name}!")
-                finalized["final_value"] = None
-                finalized["winning_candidate"] = None
-                _append_audit_log(
-                    finalized,
-                    f"[REJECTED via Deterministic Python Rule]: Rejected '{win.get('verbatim_source_text')}' on page {win.get('page_number')} as it represents Profit Before Tax (PBT) rather than {metric_name}.",
-                )
-                val = None
+    val = _apply_pbt_safety_with_repair(
+        finalized=finalized,
+        candidates=candidates,
+        metric_name=metric["name"],
+        target_scope=target_scope,
+        label=label,
+        emit=emit,
+    )
 
     # emit(f"[{label}] Finalized: {'FOUND (' + str(val) + ')' if val is not None else 'REJECTED ALL'} in {elapsed:.1f}s")
     return {
@@ -390,6 +381,93 @@ async def _finalize_one_metric(
         "finalized": finalized, "usage": usage, "elapsed_s": round(elapsed, 2),
         "target_scope": target_scope
     }
+
+
+def _apply_pbt_safety_with_repair(
+    finalized: dict,
+    candidates: list[dict],
+    metric_name: str,
+    target_scope: str,
+    label: str,
+    emit: Callable[[str], None] = print,
+) -> Any:
+    """Repair L2 winner from a matching non-PBT candidate before wiping on statutory PBT substring."""
+    val = finalized.get("final_value")
+    win = finalized.get("winning_candidate")
+    if val is not None and win is not None:
+        verbatim = win.get("verbatim_source_text", "") or ""
+        if "Margin" not in metric_name and any(m_type in metric_name for m_type in ["EBIT", "EBITDA"]):
+            if _is_statutory_pbt_verbatim(verbatim):
+                win_pg = win.get("page_number")
+                norm_val = _normalize_val(val)
+                repair_cand = None
+                for c in candidates:
+                    c_verb = c.get("verbatim_source_text", "") or ""
+                    if _is_statutory_pbt_verbatim(c_verb):
+                        continue
+                    c_val = c.get("current_year_value")
+                    if win_pg is not None and c.get("page_number") == win_pg and _normalize_val(c_val) is not None:
+                        c_scope = str(c.get("entity_context", "")).strip().lower()
+                        if c_scope in (target_scope.lower(), "unclear", "") or repair_cand is None:
+                            repair_cand = c
+                            if c_scope == target_scope.lower():
+                                break
+                if repair_cand is None and norm_val is not None:
+                    for c in candidates:
+                        c_verb = c.get("verbatim_source_text", "") or ""
+                        if not _is_statutory_pbt_verbatim(c_verb) and _normalize_val(c.get("current_year_value")) == norm_val:
+                            repair_cand = c
+                            break
+                if repair_cand is not None:
+                    finalized["winning_candidate"] = dict(repair_cand)
+                    finalized["final_value"] = str(repair_cand["current_year_value"])
+                    _append_audit_log(
+                        finalized,
+                        f"[REPAIRED via Non-PBT Candidate Match]: Replaced statutory PBT quote on p.{win_pg} with non-PBT candidate {repair_cand.get('verbatim_source_text', '')[:80]!r}.",
+                    )
+                    return finalized["final_value"]
+
+                emit(f"[{label}] Deterministic rejection triggered: candidate verbatim '{win.get('verbatim_source_text')}' is statutory PBT, NOT {metric_name}!")
+                finalized["final_value"] = None
+                finalized["winning_candidate"] = None
+                _append_audit_log(
+                    finalized,
+                    f"[REJECTED via Deterministic Python Rule]: Rejected '{win.get('verbatim_source_text')}' on page {win.get('page_number')} as it represents Profit Before Tax (PBT) rather than {metric_name}.",
+                )
+                return None
+    return val
+
+
+def _enforce_standalone_only_lock(
+    finalized_cons: list[dict],
+    finalized_std: list[dict],
+    max_cons_prob: float,
+    emit: Callable[[str], None] = print,
+) -> None:
+    """Enforce Standalone-Only Vision Scope Lock after hybrid escalation."""
+    for c_item, s_item in zip(finalized_cons, finalized_std):
+        if c_item.get("final_value") is not None:
+            old_val = c_item["final_value"]
+            old_win = c_item.get("winning_candidate")
+            if s_item.get("final_value") is None:
+                s_item["final_value"] = old_val
+                if isinstance(old_win, dict):
+                    win_copy = dict(old_win)
+                    win_copy["entity_context"] = "Standalone"
+                    s_item["winning_candidate"] = win_copy
+                else:
+                    s_item["winning_candidate"] = old_win
+                _append_audit_log(
+                    s_item,
+                    f"[VISION SCOPE LOCK - Standalone-Only PDF]: Moved '{old_val}' from Consolidated post-escalation (max P(cons)={max_cons_prob:.2f}).",
+                )
+            c_item["final_value"] = None
+            c_item["winning_candidate"] = None
+            _append_audit_log(
+                c_item,
+                f"[CLEARED via Vision Scope Lock]: PDF has no Consolidated Financial Statements (max P(cons)={max_cons_prob:.2f}).",
+            )
+    emit(f"[Hybrid-L2] Re-applied Vision Standalone-Only Scope Lock post-escalation (max P(cons)={max_cons_prob:.2f}).")
 
 
 # ── Deterministic Post-Processing Firewalls & Guards ─────────────────────────
@@ -784,6 +862,13 @@ async def run_extraction(
                         esc_std = {r["metric"]: r["finalized"] for r in l2_results if r.get("target_scope") == "Standalone"}
                         finalized_cons = [esc_cons.get(m["metric_target"], m) for m in finalized_cons]
                         finalized_std = [esc_std.get(m["metric_target"], m) for m in finalized_std]
+                if decisions_res.is_standalone_only:
+                    _enforce_standalone_only_lock(
+                        finalized_cons,
+                        finalized_std,
+                        decisions_res.has_consolidated_prob,
+                        emit=emit,
+                    )
 
         if l2_mode not in ("decisions", "hybrid") or use_flash_l2_fallback:
             l2_tasks = []
@@ -836,6 +921,14 @@ async def run_extraction(
 
         _apply_post_processing_guards(finalized_cons, "Consolidated", emit=emit)
         _apply_post_processing_guards(finalized_std, "Standalone", emit=emit)
+        inline_partA_changes = apply_pure_json_post_cleanup(
+            finalized_cons,
+            finalized_std,
+            harvested_candidates,
+            fy_year=doc.fy_year,
+        )
+        if inline_partA_changes:
+            emit(f"[Post-Cleanup] Applied {len(inline_partA_changes)} Part A deterministic adjustment(s).")
 
         # Recalculate coverage cover dicts
         cons_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_cons}
@@ -879,6 +972,8 @@ async def run_extraction(
             "decisions_cost_usd": round(decisions_cost_usd, 5),
             "decisions_cost_inr": round(decisions_cost_usd * 95.07, 2),
             "l2_escalated_slots": len(l2_results) if l2_mode == "hybrid" else 0,
+            "vision_standalone_only": bool(decisions_res.is_standalone_only) if decisions_res else False,
+            "page_anchor_escalations": len(decisions_res.page_anchor_mismatches) if decisions_res else 0,
             "total_cost_usd": round(cost_usd, 4),
             "total_cost_inr": round(cost_inr, 2),
             "elapsed_seconds": round(elapsed_seconds, 2),
@@ -1145,6 +1240,14 @@ async def run_extraction_from_uri(
 
         _apply_post_processing_guards(finalized_cons, "Consolidated", emit=emit)
         _apply_post_processing_guards(finalized_std, "Standalone", emit=emit)
+        inline_partA_changes = apply_pure_json_post_cleanup(
+            finalized_cons,
+            finalized_std,
+            harvested_candidates,
+            fy_year=doc.fy_year,
+        )
+        if inline_partA_changes:
+            emit(f"[Post-Cleanup] Applied {len(inline_partA_changes)} Part A deterministic adjustment(s).")
 
         cons_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_cons}
         std_coverage = {m["metric_target"]: (m.get("final_value") is not None) for m in finalized_std}

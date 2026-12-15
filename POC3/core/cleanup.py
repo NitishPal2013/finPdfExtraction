@@ -137,6 +137,8 @@ def apply_pure_json_post_cleanup(
                 continue
             logs = item.get("rejection_audit_log") or []
             log_joined = "\n".join(str(x) for x in logs)
+            if "[CLEARED Fix " in log_joined:
+                continue
             if "[ACCEPTED Winner" in log_joined and "[REJECTED via Deterministic Python Rule]" in log_joined:
                 m_pg = re.search(r"\[ACCEPTED Winner on Page (\d+)\]", log_joined)
                 if m_pg:
@@ -175,6 +177,8 @@ def apply_pure_json_post_cleanup(
         s_log_list = [str(x) for x in (s_item.get("rejection_audit_log") or [])]
         c_logs = "\n".join(c_log_list)
         s_logs = "\n".join(s_log_list)
+        if "[CLEARED Fix " in c_logs or "[CLEARED Fix " in s_logs:
+            continue
 
         matched_recovery = None
         for idx, cand in enumerate(cands):

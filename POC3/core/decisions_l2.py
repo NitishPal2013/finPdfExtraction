@@ -52,6 +52,9 @@ class DecisionsL2Result:
     finalized_consolidated: list[dict] = field(default_factory=list)
     finalized_standalone: list[dict] = field(default_factory=list)
     low_confidence_slots: list[tuple[str, str]] = field(default_factory=list)  # (metric_name, scope)
+    is_standalone_only: bool = False
+    has_consolidated_prob: float = 1.0
+    page_anchor_mismatches: list[tuple[str, int]] = field(default_factory=list)  # (metric_name, cand_idx)
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
@@ -59,6 +62,21 @@ class DecisionsL2Result:
     elapsed_seconds: float = 0.0
     api_calls: int = 0
     total_questions: int = 0
+
+
+def _scope_lock_question() -> dict[str, Any]:
+    """Binary Vision question checking whether Consolidated Financial Statements exist in this PDF/chunk."""
+    return {
+        "type": "noul",
+        "instructions": (
+            "Visually inspect the statutory financial statement headers, auditor reports, and table titles in this PDF / chunk. "
+            "Does this document / chunk contain an Independent Auditor's Report on Consolidated Financial Statements, "
+            "Consolidated Balance Sheet, Consolidated Statement of Profit & Loss, Consolidated Cash Flow Statement, "
+            "or Notes to Consolidated Financial Statements? "
+            "Answer YES if Consolidated Financial Statements or Group-Consolidated financial tables exist here; "
+            "answer NO if only Standalone (Parent company) financial statements exist in these pages."
+        ),
+    }
 
 
 def _format_cand_brief(idx: int, c: dict) -> str:
@@ -94,12 +112,13 @@ def _build_questions_for_candidates(
     harvested_candidates: dict[str, list[dict]],
     fy_year: str,
     page_range: tuple[int, int] | None = None,
+    include_scope_lock: bool = True,
 ) -> tuple[dict[str, dict], dict[tuple[int, int], int]]:
     """
     Build the Decisions API `questions` dict for candidates.
     If `page_range=(start_1idx, end_1idx)` is given (chunked Large PDF mode),
     only candidates whose `page_number` falls within `page_range` (or is None)
-    are included for this chunk.
+    are included for this chunk, plus a `anchored_{m_idx}_{i}` visual check.
     """
     questions: dict[str, dict] = {}
     included_cands: dict[tuple[int, int], int] = {}
@@ -157,10 +176,22 @@ def _build_questions_for_candidates(
                 ),
             }
 
+            # 3) Multi-slice Vision Page-Anchor Check: catch wrong L1 page citations before silent drop
+            if page_range is not None and isinstance(pg, int):
+                questions[f"anchored_{m_idx}_{i}"] = {
+                    "type": "noul",
+                    "instructions": (
+                        f"Look visually around page {pg} inside this PDF chunk. "
+                        f"Is candidate value {c.get('current_year_value')!r} (for '{mname}' under section {c.get('table_or_section')!r}) "
+                        f"visibly present on or near page {pg} in this chunk? "
+                        f"Answer YES if visibly present here, or NO if that figure/section does not appear on these pages (wrong page citation)."
+                    ),
+                }
+
         if not chunk_cand_indices:
             continue
 
-        # 3) Winner selection per scope
+        # 4) Winner selection per scope
         for scope in ("Consolidated", "Standalone"):
             criteria = {
                 "NONE": f"None of the candidates is a valid, definition-compliant {scope} '{mname}' for {fy_year}."
@@ -177,6 +208,9 @@ def _build_questions_for_candidates(
                 ),
                 "criteria": criteria,
             }
+
+    if questions and include_scope_lock:
+        questions["doc_has_consolidated_statements"] = _scope_lock_question()
 
     return questions, included_cands
 
@@ -316,13 +350,28 @@ async def run_decisions_layer2(
             )
 
     merged_answers: dict[str, dict] = {}
+    slice_cons_probs: list[float] = []
+    unqueried_cloud_indices: list[int] = []
+    unqueried_local_indices: list[int] = []
+    total_slices = (
+        len(cloud_slices)
+        if cloud_slices is not None
+        else (len(local_chunks) if local_chunks is not None else 1)
+    )
     total_in_tokens = 0
     total_out_tokens = 0
     total_questions = 0
     api_calls = 0
 
+    def _record_slice_cons_prob(answers: dict[str, dict]) -> None:
+        sc_ans = answers.get("doc_has_consolidated_statements")
+        if isinstance(sc_ans, dict) and "noul" in sc_ans:
+            slice_cons_probs.append(float(sc_ans.get("noul", 1.0)))
+
     def _merge_chunk_answers(chunk_answers: dict[str, dict]) -> None:
         for k, v in chunk_answers.items():
+            if k == "doc_has_consolidated_statements":
+                continue
             if k not in merged_answers:
                 merged_answers[k] = v
             elif k.startswith("winner_"):
@@ -330,6 +379,10 @@ async def run_decisions_layer2(
                 if prev.get("choice") == "NONE" and v.get("choice") != "NONE":
                     merged_answers[k] = v
                 elif v.get("choice") != "NONE" and v.get("confidence", 0) > prev.get("confidence", 0):
+                    merged_answers[k] = v
+            elif k.startswith("anchored_"):
+                prev = merged_answers[k]
+                if float(v.get("noul", 0.0)) > float(prev.get("noul", 0.0)):
                     merged_answers[k] = v
 
     async with httpx.AsyncClient() as client:
@@ -341,7 +394,9 @@ async def run_decisions_layer2(
                 data = await _post_decisions_with_retry(
                     client, api_key, questions, emit, file_uri=file_uri, pdf_path=None if file_uri else pdf_path
                 )
-                merged_answers.update(data.get("answers", {}))
+                ans_dict = data.get("answers", {})
+                _record_slice_cons_prob(ans_dict)
+                _merge_chunk_answers(ans_dict)
                 usage = data.get("usage", {})
                 total_in_tokens += usage.get("total_input_tokens", 0)
                 total_out_tokens += usage.get("total_output_tokens", 0)
@@ -351,7 +406,7 @@ async def run_decisions_layer2(
             async def _run_cloud_slice(idx: int, page_range: tuple[int, int]):
                 questions, _ = _build_questions_for_candidates(harvested_candidates, fy_year, page_range=page_range)
                 if not questions:
-                    return None, 0
+                    return idx, None, 0
                 emit(
                     f"[Decisions-L2] Calling {DECISIONS_MODEL} via cloud page_options slice {idx+1}/{len(cloud_slices)} "
                     f"(pages {page_range[0]}-{page_range[1]}, {len(questions)} questions)..."
@@ -359,15 +414,18 @@ async def run_decisions_layer2(
                 data = await _post_decisions_with_retry(
                     client, api_key, questions, emit, file_uri=file_uri, page_range=page_range
                 )
-                return data, len(questions)
+                return idx, data, len(questions)
 
             slice_results = await asyncio.gather(
                 *(_run_cloud_slice(idx, pr) for idx, pr in enumerate(cloud_slices))
             )
-            for data, q_cnt in slice_results:
+            for idx, data, q_cnt in slice_results:
                 if data is None:
+                    unqueried_cloud_indices.append(idx)
                     continue
-                _merge_chunk_answers(data.get("answers", {}))
+                ans_dict = data.get("answers", {})
+                _record_slice_cons_prob(ans_dict)
+                _merge_chunk_answers(ans_dict)
                 usage = data.get("usage", {})
                 total_in_tokens += usage.get("total_input_tokens", 0)
                 total_out_tokens += usage.get("total_output_tokens", 0)
@@ -378,23 +436,85 @@ async def run_decisions_layer2(
                 page_range = (ch.start_page + 1, ch.end_page + 1)
                 questions, _ = _build_questions_for_candidates(harvested_candidates, fy_year, page_range=page_range)
                 if not questions:
+                    unqueried_local_indices.append(idx)
                     continue
                 emit(
                     f"[Decisions-L2] Calling {DECISIONS_MODEL} on local chunk {idx+1}/{len(local_chunks)} "
                     f"(pages {page_range[0]}-{page_range[1]}, {len(questions)} questions)..."
                 )
                 data = await _post_decisions_with_retry(client, api_key, questions, emit, pdf_path=ch.path)
-                _merge_chunk_answers(data.get("answers", {}))
+                ans_dict = data.get("answers", {})
+                _record_slice_cons_prob(ans_dict)
+                _merge_chunk_answers(ans_dict)
                 usage = data.get("usage", {})
                 total_in_tokens += usage.get("total_input_tokens", 0)
                 total_out_tokens += usage.get("total_output_tokens", 0)
                 total_questions += len(questions)
                 api_calls += 1
 
-    # Reconstruct exact FinalizedMetricPOC3 lists + track low-confidence slots for hybrid escalation
+        # Zero-waste safety check: if all queried slices lack Consolidated statements AND
+        # something tried to enter Consolidated (winner or escalation), check unqueried slices before locking.
+        def _PreliminaryConsActivity() -> bool:
+            for m_idx, m in enumerate(METRIC_METADATA):
+                w_ans = merged_answers.get(f"winner_{m_idx}_Consolidated", {})
+                if w_ans.get("choice", "NONE") != "NONE":
+                    return True
+                for i in range(len(harvested_candidates.get(m["name"], []))):
+                    s_ans = merged_answers.get(f"scope_{m_idx}_{i}", {})
+                    sc_p = float(s_ans.get("probabilities", {}).get("Consolidated", 0.0))
+                    if s_ans.get("choice") == "Consolidated" or sc_p >= 0.30:
+                        return True
+            return False
+
+        if slice_cons_probs and max(slice_cons_probs) < 0.35 and (unqueried_cloud_indices or unqueried_local_indices):
+            if _PreliminaryConsActivity():
+                scope_q = {"doc_has_consolidated_statements": _scope_lock_question()}
+                if unqueried_cloud_indices and cloud_slices is not None:
+                    emit(
+                        f"[Decisions-L2] Vision Scope Lock safety check on {len(unqueried_cloud_indices)} unqueried cloud slice(s)..."
+                    )
+                    followup_res = await asyncio.gather(
+                        *(
+                            _post_decisions_with_retry(
+                                client, api_key, scope_q, emit, file_uri=file_uri, page_range=cloud_slices[u_idx]
+                            )
+                            for u_idx in unqueried_cloud_indices
+                        )
+                    )
+                    for data in followup_res:
+                        _record_slice_cons_prob(data.get("answers", {}))
+                        usage = data.get("usage", {})
+                        total_in_tokens += usage.get("total_input_tokens", 0)
+                        total_out_tokens += usage.get("total_output_tokens", 0)
+                        total_questions += 1
+                        api_calls += 1
+                    unqueried_cloud_indices.clear()
+                elif unqueried_local_indices and local_chunks is not None:
+                    emit(
+                        f"[Decisions-L2] Vision Scope Lock safety check on {len(unqueried_local_indices)} unqueried local chunk(s)..."
+                    )
+                    for u_idx in list(unqueried_local_indices):
+                        data = await _post_decisions_with_retry(
+                            client, api_key, scope_q, emit, pdf_path=local_chunks[u_idx].path
+                        )
+                        _record_slice_cons_prob(data.get("answers", {}))
+                        usage = data.get("usage", {})
+                        total_in_tokens += usage.get("total_input_tokens", 0)
+                        total_out_tokens += usage.get("total_output_tokens", 0)
+                        total_questions += 1
+                        api_calls += 1
+                    unqueried_local_indices.clear()
+
+    max_cons_prob = max(slice_cons_probs) if slice_cons_probs else 1.0
+    all_slices_checked = (len(slice_cons_probs) >= total_slices) and bool(slice_cons_probs)
+    is_standalone_only = bool(all_slices_checked and max_cons_prob < 0.35)
+
+    # Reconstruct exact FinalizedMetricPOC3 lists + track low-confidence slots & anchor mismatches
     finalized_cons: list[dict] = []
     finalized_std: list[dict] = []
     low_confidence_slots: list[tuple[str, str]] = []
+    page_anchor_mismatches: list[tuple[str, int]] = []
+    seen_anchor_keys: set[tuple[str, int]] = set()
 
     for m_idx, m in enumerate(METRIC_METADATA):
         mname = m["name"]
@@ -431,6 +551,19 @@ async def run_decisions_layer2(
 
                 if pred_scope == scope or scope_p >= 0.30:
                     any_in_scope = True
+
+                # Part B.2: Check multi-slice visual page-anchor score; escalate to full-PDF Flash-Lite if misplaced
+                anc_ans = merged_answers.get(f"anchored_{m_idx}_{i}")
+                if isinstance(anc_ans, dict) and "noul" in anc_ans:
+                    anc_p = float(anc_ans.get("noul", 1.0))
+                    if anc_p < 0.40:
+                        ambiguous = True
+                        if (mname, i) not in seen_anchor_keys:
+                            seen_anchor_keys.add((mname, i))
+                            page_anchor_mismatches.append((mname, i))
+                        audit_log.append(
+                            f"[CAND_{i} PAGE-ANCHOR MISMATCH]: P(present_in_chunk)={anc_p:.2f} around p.{c.get('page_number')} -> escalating to full-PDF Flash-Lite L2."
+                        )
 
                 # Decisions API excels at scope classification (94-99% accuracy),
                 # but as a 0-thinking-token classifier it can over-reject valid accounting
@@ -517,6 +650,64 @@ async def run_decisions_layer2(
                 ).model_dump()
             )
 
+    # ── Part B.1: Apply Gemini Vision Scope Lock when entire PDF has no Consolidated statements ──
+    cons_map = {m["metric_target"]: m for m in finalized_cons}
+    std_map = {m["metric_target"]: m for m in finalized_std}
+    if is_standalone_only:
+        emit(
+            f"[Decisions-L2] Vision Scope Lock ACTIVE (Standalone-only PDF; max P(cons)={max_cons_prob:.2f} < 0.35). "
+            "Moving Consolidated winners to Standalone if empty & locking Consolidated=None."
+        )
+        for m_item_c, m_item_s in zip(finalized_cons, finalized_std):
+            if m_item_c.get("final_value") is not None:
+                old_val = m_item_c["final_value"]
+                old_win = m_item_c.get("winning_candidate")
+                if m_item_s.get("final_value") is None:
+                    m_item_s["final_value"] = old_val
+                    if isinstance(old_win, dict):
+                        win_copy = dict(old_win)
+                        win_copy["entity_context"] = "Standalone"
+                        m_item_s["winning_candidate"] = win_copy
+                    else:
+                        m_item_s["winning_candidate"] = old_win
+                    m_item_s.setdefault("rejection_audit_log", []).append(
+                        f"[VISION SCOPE LOCK - Standalone-Only PDF]: Moved '{old_val}' from Consolidated since full-PDF Gemini Vision found no Consolidated Financial Statements (max P(cons)={max_cons_prob:.2f})."
+                    )
+                m_item_c["final_value"] = None
+                m_item_c["winning_candidate"] = None
+                m_item_c.setdefault("rejection_audit_log", []).append(
+                    f"[CLEARED via Vision Scope Lock]: Full-PDF Gemini Vision confirmed no Consolidated Financial Statements (max P(cons)={max_cons_prob:.2f})."
+                )
+
+        cleaned_slots: list[tuple[str, str]] = []
+        for mname, sc in low_confidence_slots:
+            if sc == "Consolidated":
+                if std_map.get(mname, {}).get("final_value") is None and harvested_candidates.get(mname):
+                    if (mname, "Standalone") not in cleaned_slots:
+                        cleaned_slots.append((mname, "Standalone"))
+            else:
+                if (mname, sc) not in cleaned_slots:
+                    cleaned_slots.append((mname, sc))
+        low_confidence_slots = cleaned_slots
+
+    # ── Part B.3: Paired-Scope Escalation (prevents Split-Brain Deadlocks at runtime) ─────────
+    paired_slots: list[tuple[str, str]] = []
+    seen_slots: set[tuple[str, str]] = set()
+    for s in low_confidence_slots:
+        if s not in seen_slots:
+            seen_slots.add(s)
+            paired_slots.append(s)
+    for mname, sc in list(paired_slots):
+        other_sc = "Standalone" if sc == "Consolidated" else "Consolidated"
+        if other_sc == "Consolidated" and is_standalone_only:
+            continue
+        other_item = cons_map.get(mname) if other_sc == "Consolidated" else std_map.get(mname)
+        if other_item is not None and other_item.get("final_value") is None and harvested_candidates.get(mname):
+            if (mname, other_sc) not in seen_slots:
+                seen_slots.add((mname, other_sc))
+                paired_slots.append((mname, other_sc))
+    low_confidence_slots = paired_slots
+
     cost_usd = (total_in_tokens / 1_000_000) * DECISIONS_INPUT_RATE_PER_1M
     cost_inr = cost_usd * INR_PER_USD
     elapsed = round(time.time() - t0, 2)
@@ -524,13 +715,17 @@ async def run_decisions_layer2(
     emit(
         f"[Decisions-L2] Done in {elapsed:.1f}s ({api_calls} call(s), {total_questions} questions, "
         f"{total_in_tokens:,} in / 0 out tokens, ₹{cost_inr:.2f} / ${cost_usd:.4f}, "
-        f"{len(low_confidence_slots)} low-confidence slot(s))."
+        f"{len(low_confidence_slots)} low-confidence slot(s), standalone_only={is_standalone_only}, "
+        f"anchor_mismatches={len(page_anchor_mismatches)})."
     )
 
     return DecisionsL2Result(
         finalized_consolidated=finalized_cons,
         finalized_standalone=finalized_std,
         low_confidence_slots=low_confidence_slots,
+        is_standalone_only=is_standalone_only,
+        has_consolidated_prob=round(max_cons_prob, 4),
+        page_anchor_mismatches=page_anchor_mismatches,
         input_tokens=total_in_tokens,
         output_tokens=total_out_tokens,
         cost_usd=round(cost_usd, 5),

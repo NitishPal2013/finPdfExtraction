@@ -308,31 +308,30 @@ METRIC_METADATA: list[MetricDef] = [
         "name": "Adjusted EBIT",
         "type": "Currency",
         "accept": [
-            "Adjusted EBIT", "Normalized EBIT", "Underlying EBIT", "EBIT before exceptional items", 
-            "Pro-forma EBIT", "Adjusted Operating EBIT", "Adjusted PBIT", "Adjusted Profit before interest and tax", 
-            "Adjusted Operating Profit", "Normalized PBIT", "Underlying PBIT", "Operating Profit before exceptional items", 
-            "PBIT before exceptional items", "Profit before finance costs, tax and exceptional items", 
-            "Adjusted Operating Income"
+            "Adjusted EBIT", "Normalized EBIT", "Underlying EBIT", "EBIT before exceptional items",
+            "Pro-forma EBIT", "Adjusted Operating EBIT", "Adjusted PBIT", "Adjusted Profit before interest and tax",
+            "Adjusted Operating Profit", "Normalized PBIT", "Underlying PBIT", "Operating Profit before exceptional items",
+            "PBIT before exceptional items", "Adjusted Operating Income"
         ],
         "reject": [
-            "Reported EBIT", "plain EBIT", "PBIT (plain)", "EBITDA", "Adjusted EBITDA", "Adjusted EBIT Margin", 
-            "Adjusted Operating Profit Margin", "Adjusted PBIT Margin", "Segment EBIT", "before Depreciation", 
-            "Profit before Interest, Depreciation", "Profit before Finance Costs, Depreciation", "before tax", 
-            "Profit before tax", "PBT", "before exceptional and extraordinary items and tax", 
+            "Reported EBIT", "plain EBIT", "PBIT (plain)", "EBITDA", "Adjusted EBITDA", "Adjusted EBIT Margin",
+            "Adjusted Operating Profit Margin", "Adjusted PBIT Margin", "Segment EBIT", "before Depreciation",
+            "Profit before Interest, Depreciation", "Profit before Finance Costs, Depreciation", "before tax",
+            "Profit before tax", "PBT", "before exceptional and extraordinary items and tax",
             "Profit/(loss) before exceptional items and tax", "Profit before exceptional items and tax", "Segment Adjusted EBIT"
         ],
         "definition": (
             "EBIT (`Operating Profit / PBIT`) explicitly adjusted for non-recurring operational items, restructuring charges, or one-off exceptional items to show 'clean' operating performance.\n"
             "DISCRIMINATOR RULES:\n"
             "- VALUE TYPE: Absolute Currency at the operating level (NEVER a percentage / margin, NEVER pre-tax PBT, NEVER post-tax PAT).\n"
-            "- BASIS: Adjusted/Normalized — the printed label MUST contain 'Adjusted' / 'Normalized' / 'Underlying' alongside EBIT / PBIT / Operating Profit, OR represent statutory `Profit before finance costs, tax and exceptional items`.\n"
-            "- NEVER MAP TO THIS BUCKET: plain/Reported EBIT (`→ EBIT`); EBITDA / Adjusted EBITDA (`the letter 'D' matters — Depreciation MUST be subtracted in EBIT`); Adjusted EBIT Margin; statutory PBT line `'Profit before exceptional items and tax'` (`Schedule III trap — Interest is already subtracted`); Segment Adjusted EBIT."
+            "- BASIS: Adjusted/Normalized — the printed label MUST contain an explicit adjustment qualifier ('Adjusted' / 'Normalized' / 'Underlying' / 'Pro-forma') OR represent a genuinely distinct value after excluding documented one-off/exceptional items. Plain boilerplate statutory Schedule III labels ('Profit before finance costs, tax and exceptional items') with no distinct adjustment belong to plain EBIT, NOT Adjusted EBIT.\n"
+            "- NEVER MAP TO THIS BUCKET: plain/Reported EBIT (`→ EBIT`) or an identical unadjusted copy of EBIT; EBITDA / Adjusted EBITDA (`the letter 'D' matters — Depreciation MUST be subtracted in EBIT`); Adjusted EBIT Margin; statutory PBT line `'Profit before exceptional items and tax'` (`Schedule III trap — Interest is already subtracted`); Segment Adjusted EBIT."
         ),
         "layer2_rules": (
             "MANDATORY STEP-BY-STEP ACCOUNTING & DEPRECIATION/INTEREST FIREWALL:\n"
             "1. STEP 1 (🚨 DEPRECIATION EXCLUSION FIREWALL - CRITICAL): You MUST check if Depreciation and Amortization have been subtracted! If the candidate label literally says 'before Depreciation', 'before D&A', or 'Profit before finance costs, depreciation and exceptional items', Depreciation has NOT been subtracted! That represents EBITDA / Adjusted EBITDA, NEVER Adjusted EBIT (`PBIT`). STRICTLY REJECT IT!\n"
-            "2. STEP 2 (🚨 SCHEDULE III INTEREST TRAP FIREWALL - CRITICAL): ACTIVATE KNOWLEDGE of Indian Companies Act Schedule III (Division II Ind AS P&L structure). You MUST check if Finance Costs (`Interest`) have been subtracted! In an audited Schedule III P&L Statement, the line item titled `'Profit / (loss) before exceptional items and tax'` (`or 'Profit before tax'`) appears AFTER Finance Costs have already been deducted! That represents PBT / EBT before exceptional items, NEVER Adjusted EBIT! For a candidate to be Adjusted EBIT (`Adjusted PBIT`), it MUST explicitly state `'before finance costs'` (`e.g., 'Profit before finance costs, tax and exceptional items'`) OR verify that Finance Costs have NOT been deducted yet. STRICTLY REJECT line items where Interest has been deducted!\n"
-            "3. STEP 3 (EXCEPTIONAL ADJUSTMENT PROOF): Confirm the figure explicitly removes/adjusts operational one-off exceptional items (`Note 33/34`). Do not grab plain unadjusted EBIT or PBIT.\n"
+            "2. STEP 2 (🚨 SCHEDULE III INTEREST TRAP FIREWALL - CRITICAL): ACTIVATE KNOWLEDGE of Indian Companies Act Schedule III (Division II Ind AS P&L structure). You MUST check if Finance Costs (`Interest`) have been subtracted! In an audited Schedule III P&L Statement, the line item titled `'Profit / (loss) before exceptional items and tax'` (`or 'Profit before tax'`) appears AFTER Finance Costs have already been deducted! That represents PBT / EBT before exceptional items, NEVER Adjusted EBIT! For a candidate to be Adjusted EBIT (`Adjusted PBIT`), it MUST explicitly state `'before finance costs'` OR verify that Finance Costs have NOT been deducted yet. STRICTLY REJECT line items where Interest has been deducted!\n"
+            "3. STEP 3 (EXCEPTIONAL ADJUSTMENT PROOF — NO PLAIN DUPLICATES): Confirm the figure carries an explicit adjustment qualifier ('Adjusted' / 'Normalized' / 'Underlying' / 'Pro-forma') or explicitly removes documented one-off exceptional items resulting in a value distinct from plain EBIT. Do NOT grab boilerplate plain statutory labels ('Profit before finance costs, exceptional items and tax') as Adjusted EBIT when no adjustment exists!\n"
             "4. STEP 4 (MATHEMATICAL IDENTITY CHECK): Confirm that Adjusted EBIT is numerically lower than Adjusted EBITDA by the statutory depreciation amount ($Adjusted EBIT < Adjusted EBITDA$).\n"
             "5. STEP 5 (DUAL-SCOPE ENFORCEMENT): For Consolidated scope, select group-level Adjusted PBIT. Strictly reject Note 38/54 Segment Adjusted EBIT."
         ),
@@ -340,21 +339,20 @@ METRIC_METADATA: list[MetricDef] = [
     {
         "name": "Adjusted EBITDA",
         "type": "Currency",
-        "accept": ["Adjusted EBITDA", "Normalized EBITDA", "Pro-forma EBITDA", "Underlying EBITDA", "EBITDA before exceptional items", "Adjusted Operating EBITDA", "adjusted operating EBITDA", "Profit before Finance Costs, Depreciation and Exceptional Items", "Profit before Interest, Depreciation and Exceptional Items", "Profit before Depreciation, Interest and Tax (before exceptional items)"],
-        "reject": ["Plain EBITDA", "Reported EBITDA", "PBITDA (plain)", "EBIT", "Adjusted EBIT", "Adjusted EBITDA Margin", "Normalized EBITDA Margin", "Cash Profit", "Segment EBITDA", "Segment Result"],
+        "accept": ["Adjusted EBITDA", "Normalized EBITDA", "Pro-forma EBITDA", "Underlying EBITDA", "EBITDA before exceptional items", "Adjusted Operating EBITDA", "adjusted operating EBITDA", "EBITDA excluding one-time items"],
+        "reject": ["Plain EBITDA", "Reported EBITDA", "PBITDA (plain)", "EBIT", "Adjusted EBIT", "Adjusted EBITDA Margin", "Normalized EBITDA Margin", "Cash Profit", "Segment EBITDA", "Segment Result", "Profit before Finance Costs, Depreciation and Exceptional Items (when unadjusted plain EBITDA)"],
         "definition": (
             "EBITDA further refined to exclude items like restructuring costs, stock-based compensation, forex devaluations, or legal settlements to reflect true recurring operational cash generation.\n"
             "DISCRIMINATOR RULES:\n"
             "- VALUE TYPE: Absolute Currency (NEVER a percentage / margin).\n"
-            "- BASIS: Adjusted/Normalized/Pro-forma — the printed label MUST literally contain one of these qualifiers alongside 'EBITDA' OR represent statutory profit before D&A and exceptional items.\n"
-            "- NEVER MAP TO THIS BUCKET: plain/Reported EBITDA (→ EBITDA); EBIT or Adjusted EBIT (the 'D' and 'A' matter); EBITDA Margin / Adjusted EBITDA Margin; Cash Profit; segment-level EBITDA; Segment Result."
+            "- BASIS: Adjusted/Normalized/Pro-forma — the printed label MUST explicitly contain an adjustment qualifier ('Adjusted' / 'Normalized' / 'Pro-forma' / 'Underlying' / 'Excluding one-time') alongside 'EBITDA' OR represent a genuinely distinct adjusted value after excluding documented one-off/exceptional items. Plain statutory Schedule III lines ('Profit before Finance Costs, Depreciation and Exceptional Items') without an actual distinct adjustment belong to plain EBITDA, NOT Adjusted EBITDA.\n"
+            "- NEVER MAP TO THIS BUCKET: plain/Reported EBITDA (→ EBITDA) or an identical unadjusted copy of EBITDA; EBIT or Adjusted EBIT (the 'D' and 'A' matter); EBITDA Margin / Adjusted EBITDA Margin; Cash Profit; segment-level EBITDA; Segment Result."
         ),
         "layer2_rules": (
             "MANDATORY STEP-BY-STEP VERIFICATION:\n"
             "1. STEP 1 (VERIFY BASE EBITDA COMPONENTS): First, confirm that Interest, Taxes, and Depreciation & Amortization are ALL excluded! (Must be before Interest, Tax, and Depreciation).\n"
-            "2. STEP 2 (VERIFY EXCEPTIONAL / ONE-TIME ADJUSTMENT): Check whether the figure explicitly adjusts for or excludes statutory Exceptional Items (e.g., Note 33/34 forex losses, impairment, restructuring).\n"
-            "3. STEP 3 (ACCEPT STATUTORY & DESCRIPTIVE LABELS): Accept both acronym labels ('Adjusted EBITDA', 'Adjusted Operating EBITDA', 'Normalized EBITDA') AND descriptive statutory Indian GAAP labels ('Profit before Finance Costs, Depreciation and Exceptional Items' / 'Profit before Interest, Depreciation & Exceptional Items'). Do not return 0 candidates if these phrases exist!\n"
-            "4. STEP 4 (PROOF OF EXCLUSIONS BAN RULE): Do NOT select Consolidated PBT or EBT just because it says 'before exceptional items'. The item MUST be before Depreciation and Interest! Rejects statutory P&L lines titled 'Profit/(loss) before exceptional items and tax' or 'Profit before tax' from an AUDITED_TABLE."
+            "2. STEP 2 (VERIFY GENUINE ADJUSTMENT — NO BOILERPLATE DUPLICATES): Confirm the figure explicitly carries an adjustment qualifier ('Adjusted EBITDA', 'Normalized EBITDA', 'Underlying EBITDA', 'EBITDA excluding one-time/exceptional items') or excludes actual documented one-off items producing a distinct value from plain EBITDA. Do NOT map boilerplate plain statutory P&L subtotals ('Profit before Finance Costs, Depreciation and Exceptional Items') into Adjusted EBITDA when they duplicate plain EBITDA!\n"
+            "3. STEP 3 (PROOF OF EXCLUSIONS BAN RULE): Do NOT select Consolidated PBT or EBT just because it says 'before exceptional items'. The item MUST be before Depreciation and Interest! Reject statutory P&L lines titled 'Profit/(loss) before exceptional items and tax' or 'Profit before tax' from an AUDITED_TABLE."
         ),
     },
     {
@@ -806,17 +804,17 @@ METRIC_METADATA: list[MetricDef] = [
         "name": "Cash Earnings",
         "type": "Currency",
         "accept": ["Cash Earnings", "Cash Profit", "Cash PAT", "Cash Net Income"],
-        "reject": ["EBITDA", "CFO", "Operating Cash Flow", "Net Profit", "PAT", "Free Cash Flow", "FCF", "Cash Loss", "Adjusted Earnings"],
+        "reject": ["EBITDA", "CFO", "Operating Cash Flow", "Net Profit", "PAT", "Free Cash Flow", "FCF", "Cash Loss", "Adjusted Earnings", "Cash Earnings Per Share", "Cash EPS", "CEPS", "Cash Profit per share"],
         "definition": (
             "Net income plus non-cash charges like depreciation and amortization. Represents the cash-generating capability of accrual profit.\n"
             "DISCRIMINATOR RULES:\n"
-            "- VALUE TYPE: Absolute Currency (a positive earnings figure — NEVER a cash-flow-statement line).\n"
-            "- BASIS: The specific 'Cash Earnings' / 'Cash Profit' label — distinct from cash-flow-statement aggregates.\n"
-            "- NEVER MAP TO THIS BUCKET: EBITDA (similar idea but a different starting point and adjustments); Operating Cash Flow / CFO (a cash-flow-statement line); plain Net Profit / PAT (accrual); Free Cash Flow (post-CapEx); Cash Loss (the negative counterpart — separate bucket); Adjusted Earnings (different qualifier semantics)."
+            "- VALUE TYPE: Aggregate Absolute Currency (NEVER a per-share figure like Cash EPS / Cash Earnings Per Share, and NEVER a cash-flow-statement line).\n"
+            "- BASIS: The specific 'Cash Earnings' / 'Cash Profit' label — distinct from cash-flow-statement aggregates and per-share ratios.\n"
+            "- NEVER MAP TO THIS BUCKET: Cash Earnings Per Share / Cash EPS / CEPS (per-share ratio, NOT aggregate currency); EBITDA (similar idea but a different starting point and adjustments); Operating Cash Flow / CFO (a cash-flow-statement line); plain Net Profit / PAT (accrual); Free Cash Flow (post-CapEx); Cash Loss (the negative counterpart — separate bucket); Adjusted Earnings (different qualifier semantics)."
         ),
         "layer2_rules": (
             "MANDATORY STEP-BY-STEP VERIFICATION:\n"
-            "1. STEP 1 (VERBATIM & FORMULA CHECK): You are evaluating Cash Earnings (Cash Profit / Cash PAT). This is statutorily defined as PAT + Depreciation & Amortization. Do not grab Operating Cash Flow (CFO) from the Cash Flow Statement!\n"
+            "1. STEP 1 (VERBATIM, AGGREGATE & FORMULA CHECK): You are evaluating aggregate Cash Earnings (Cash Profit / Cash PAT = PAT + Depreciation & Amortization). STRICTLY REJECT any per-share metric ('Cash Earnings Per Share', 'Cash EPS', 'CEPS', 'per equity share') and NEVER grab Operating Cash Flow (CFO) from the Cash Flow Statement!\n"
             "2. STEP 2 (PRECISION CHECK): If both a rounded summary table figure and an exact unrounded narrative/table figure exist, prefer the exact unrounded figure or primary table.\n"
             "3. STEP 3 (SCOPE PRUNING): Prefer Consolidated over Standalone for the overall company."
         ),
@@ -834,7 +832,7 @@ METRIC_METADATA: list[MetricDef] = [
             "- NEVER MAP TO THIS BUCKET: Net Loss / Accounting Loss / Book Loss (accrual-basis, separate concept); Cash Loss Incurrence Status (→ a yes/no Boolean disclosure, separate bucket); positive Cash Earnings (the opposite sign)."
         ),
         "layer2_rules": (
-            "VERBATIM & FORMULA CHECK: You are evaluating Cash Loss (the numeric magnitude of negative cash profit or cash operating outflow). Do not grab accrual Net Loss or Book Loss. STRICT BAN: NEVER select Operating Cash Flow (CFO / Net cash inflow/outflow from operating activities) from the Cash Flow Statement!"
+            "VERBATIM, CARO-2016 & FORMULA CHECK: You are evaluating Cash Loss (the numeric magnitude of negative cash profit or cash operating outflow). Do not grab accrual Net Loss or Book Loss. STRICT BAN: NEVER select Operating Cash Flow (CFO / Net cash inflow/outflow from operating activities) from the Cash Flow Statement! CARO 2016 WARNING (FY16-FY20): CARO 2016 did NOT contain a cash-loss reporting clause (unlike CARO 2003 pre-FY15 and CARO 2020 FY21+ Clause xvii) — NEVER infer 'NOT_INCURRED' from a CARO 2016 / Annexure A report unless the report literally states 'cash loss' / 'cash losses' verbatim!"
         ),
     },
     {
@@ -850,7 +848,7 @@ METRIC_METADATA: list[MetricDef] = [
             "- NEVER MAP TO THIS BUCKET: any numeric cash loss value (→ Cash Loss); accrual-basis Net Loss declarations; going-concern boilerplate that does not specifically address cash loss; general profitability statements."
         ),
         "layer2_rules": (
-            "BOOLEAN STATUS CHECK: You are evaluating whether the company incurred a cash loss. Look specifically in the Statutory Auditor's Report (e.g., under CARO requirements). If the Auditor's Report explicitly states 'The Company has not incurred any cash losses during the financial year', set final_value to 'false'. If it states cash losses were incurred, set final_value to 'true'."
+            "BOOLEAN STATUS CHECK & CARO 2016 WARNING: You are evaluating whether the company incurred a cash loss. Look specifically in the Statutory Auditor's Report (e.g., under CARO 2020 Clause xvii for FY21+ or CARO 2003 for pre-FY15). CRITICAL CARO 2016 RULE (FY16-FY20): CARO 2016 did NOT have a cash-loss clause! NEVER fabricate or infer 'false' from CARO 2016 / Annexure A or loan-default clauses unless the text literally and explicitly contains the words 'cash loss' or 'cash losses'. If and ONLY if the Auditor's Report explicitly states 'The Company has not incurred any cash losses during the financial year', set final_value to 'false'. If it states cash losses were incurred, set final_value to 'true'."
         ),
     },
 ]
