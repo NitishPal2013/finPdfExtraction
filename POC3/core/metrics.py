@@ -285,7 +285,7 @@ METRIC_METADATA: list[MetricDef] = [
     {
         "name": "EBITDA",
         "type": "Currency",
-        "accept": ["EBITDA", "PBITDA", "Operating EBITDA", "Profit before Interest, Depreciation and Exceptional Items", "Profit before Finance Costs, Depreciation and Exceptional Items", "Profit before Depreciation, Interest and Tax"],
+        "accept": ["EBITDA", "PBITDA", "EBIDTA", "Operating EBITDA", "Profit before Interest, Depreciation and Exceptional Items", "Profit before Finance Costs, Depreciation and Exceptional Items", "Profit before Depreciation, Interest and Tax"],
         "reject": ["EBIT", "PBIT", "Cash Profit", "PAT", "Adjusted EBITDA", "Normalized EBITDA", "Pro-forma EBITDA", "Underlying EBITDA", "EBITDA Margin", "Segment EBITDA", "Segment Result"],
         "definition": (
             "Earnings Before Interest, Taxes, Depreciation, and Amortization. A proxy for operational cash flow before capital reinvestment.\n"

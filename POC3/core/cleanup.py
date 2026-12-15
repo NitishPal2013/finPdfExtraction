@@ -33,6 +33,8 @@ def _is_statutory_pbt_verbatim(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
+    if re.search(r"\b(?:ebitda|ebidta|pbitda|ebit|pbit)\b", low) and "before tax" not in low and "pbt" not in low:
+        return False
     pbt_trigger = ("before exceptional" in low or "before tax" in low or "profit before tax" in low)
     addbacks = ("depreciation", "interest", "finance", "amortisation", "amortization")
     return pbt_trigger and not any(ab in low for ab in addbacks)
