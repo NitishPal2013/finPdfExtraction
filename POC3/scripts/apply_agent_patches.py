@@ -49,6 +49,7 @@ from POC3.core.cleanup import (
     _PER_SHARE_RE,
     _extract_fy_short,
     _is_statutory_pbt_verbatim,
+    _nums_equiv,
     apply_pure_json_cleanup,
 )
 from POC3.core.metrics import METRIC_NAMES
@@ -377,6 +378,7 @@ def main() -> None:
         harvested = raw.setdefault("harvested_candidates", {})
         file_dirty = False
 
+        patched_slots: set[tuple[str, str]] = {(norm["scope"], norm["metric_target"]) for _, norm in plist}
         for src_file, norm in plist:
             mname = norm["metric_target"]
             scope = norm["scope"]
@@ -384,6 +386,8 @@ def main() -> None:
             if target_item is None:
                 continue
             old_val = target_item.get("final_value")
+            opp_scope = "Standalone" if scope == "Consolidated" else "Consolidated"
+            opp_item = std_map.get(mname) if scope == "Consolidated" else cons_map.get(mname)
             if old_val == norm["verified_value"] and norm["verdict"] == "CONFIRMED_FN":
                 continue
 
@@ -420,6 +424,32 @@ def main() -> None:
                 "after": norm["verified_value"],
                 "page_number": norm["page_number"],
             })
+
+            # On WRONG_SCOPE_MOVE, clear the opposite scope if it still holds the misplaced equivalent value
+            if (
+                norm["verdict"] == "WRONG_SCOPE_MOVE"
+                and (opp_scope, mname) not in patched_slots
+                and opp_item is not None
+                and opp_item.get("final_value") is not None
+            ):
+                opp_old = opp_item.get("final_value")
+                eq, _ = _nums_equiv(opp_old, norm["verified_value"])
+                if eq:
+                    opp_item["final_value"] = None
+                    opp_item["winning_candidate"] = None
+                    opp_item.setdefault("rejection_audit_log", []).append(
+                        f"[CLEARED OPPOSITE SCOPE ({src_file})]: Value {opp_old!r} belonged to {scope}, moved via WRONG_SCOPE_MOVE."
+                    )
+                    applied_changes.append({
+                        "source_file": src_file,
+                        "company": norm["company"],
+                        "fy_short": norm["fy_short"],
+                        "scope": opp_scope,
+                        "metric_target": mname,
+                        "before": opp_old,
+                        "after": None,
+                        "page_number": norm["page_number"],
+                    })
 
         if file_dirty:
             cleaned, cleanup_ch, _ = apply_pure_json_cleanup(raw, stem=jf.stem)
