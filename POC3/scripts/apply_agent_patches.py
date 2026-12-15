@@ -56,6 +56,8 @@ from POC3.export.excel_export import export_to_excel
 from POC3.export.master_builder import build_company_megasheet, build_global_master_sheets
 
 _VALID_ACTIONABLE_VERDICTS = frozenset({"CONFIRMED_FN", "WRONG_VALUE_FIX", "WRONG_SCOPE_MOVE"})
+_GAAP_ADJ_BRIDGE_RE = re.compile(r"\b(gaap|ind[\s-]?as|ifrs|reconcil|transition|schedule[\s-]+ii)\b", re.I)
+_EVA_LABEL_RE = re.compile(r"\b(eva|economic\s+value\s+added)\b", re.I)
 _SEGMENT_REJECT_CUES = (
     "segment metric",
     "not total consolidated",
@@ -106,7 +108,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     company = str(rec.get("company") or "")
     fy_short = str(rec.get("fy_short") or "")
 
-    if "PDF_MISMATCH" in notes or "FILE MISMATCH" in notes:
+    if any(tok in notes.upper() for tok in ("PDF_MISMATCH", "FILE MISMATCH", "DATA INTEGRITY FLAG")):
         return "PDF_MISMATCH", None, f"{company} ({fy_short}): {notes[:160]}"
 
     if verdict == "CONFIRMED_TRUE_NULL":
@@ -161,6 +163,12 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
 
     if metric == "Cash Earnings" and _PER_SHARE_RE.search(f"{verb} {sec}"):
         return "REJECTED", None, f"per-share Cash EPS rejected for aggregate Cash Earnings: {verb[:70]!r}"
+
+    if metric == "GAAP One-time Adjustment" and not _GAAP_ADJ_BRIDGE_RE.search(f"{verb} {sec}"):
+        return "REJECTED", None, f"routine P&L exceptional/tax line lacks GAAP/Ind AS reconciliation bridge: {verb[:70]!r}"
+
+    if metric == "EVA" and not _EVA_LABEL_RE.search(f"{verb} {sec}"):
+        return "REJECTED", None, f"missing explicit 'EVA'/'Economic Value Added' label: {verb[:70]!r}"
 
     normalized = {
         "company": company,
