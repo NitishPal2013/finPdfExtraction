@@ -109,7 +109,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     company = str(rec.get("company") or "")
     fy_short = str(rec.get("fy_short") or "")
 
-    if any(tok in notes.upper() for tok in ("PDF_MISMATCH", "FILE MISMATCH", "DATA INTEGRITY FLAG")):
+    if re.search(r"(?<!no\s)(?:pdf_mismatch|file\s+mismatch|data\s+integrity\s+flag)", notes, re.I):
         return "PDF_MISMATCH", None, f"{company} ({fy_short}): {notes[:160]}"
 
     if verdict == "CONFIRMED_TRUE_NULL":
