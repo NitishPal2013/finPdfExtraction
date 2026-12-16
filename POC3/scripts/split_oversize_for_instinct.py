@@ -11,6 +11,9 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,28 @@ def _write_page_range(reader: PdfReader, start_idx: int, end_idx: int, out_path:
     return out_path.stat().st_size
 
 
+def _compress_pdf_with_gs(src: Path, dst: Path) -> bool:
+    """Compress heavy scanned PDFs with Ghostscript (/ebook) while keeping text & page count."""
+    if not shutil.which("gs"):
+        return False
+    res = subprocess.run(
+        [
+            "gs",
+            "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.4",
+            "-dPDFSETTINGS=/ebook",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-dBATCH",
+            f"-sOutputFile={dst}",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+
+
 def split_single_pdf(
     src_pdf: Path,
     splits_dir: Path,
@@ -47,8 +72,8 @@ def split_single_pdf(
     """Split src_pdf into contiguous chunks each <= hard_cap_mb."""
     src_bytes = src_pdf.stat().st_size
     src_mb = src_bytes / (1024 * 1024)
-    reader = PdfReader(str(src_pdf))
-    total_pages = len(reader.pages)
+    orig_reader = PdfReader(str(src_pdf))
+    total_pages = len(orig_reader.pages)
     if total_pages == 0:
         raise ValueError(f"Zero pages in {src_pdf}")
 
@@ -59,38 +84,73 @@ def split_single_pdf(
         old.unlink()
 
     hard_cap_bytes = int(hard_cap_mb * 1024 * 1024)
-    est_pages = max(1, int(total_pages * (target_mb / max(src_mb, 1.0)) * 0.85))
+    work_reader = orig_reader
+    tmp_gs_file: Path | None = None
+    try:
+        if src_mb > 60.0:
+            tmp_gs_file = Path(tempfile.gettempdir()) / f"{slug}__{yy}_gs.pdf"
+            if _compress_pdf_with_gs(src_pdf, tmp_gs_file):
+                gs_reader = PdfReader(str(tmp_gs_file))
+                assert len(gs_reader.pages) == total_pages, (
+                    f"Ghostscript page count mismatch for {src_pdf}: {len(gs_reader.pages)} != {total_pages}"
+                )
+                work_reader = gs_reader
+                gs_sz = tmp_gs_file.stat().st_size
+                src_mb = gs_sz / (1024 * 1024)
+                if gs_sz <= hard_cap_bytes:
+                    fname = f"{slug}__{yy}__part01_p1-{total_pages}.pdf"
+                    out_path = splits_dir / fname
+                    shutil.copy2(tmp_gs_file, out_path)
+                    return [{
+                        "filename": fname,
+                        "rel_path": f"{splits_dir.name}/{fname}",
+                        "page_start": 1,
+                        "page_end": total_pages,
+                        "page_count": total_pages,
+                        "size_mb": round(gs_sz / (1024 * 1024), 2),
+                    }]
 
-    parts: list[dict[str, Any]] = []
-    pos = 0
-    part_num = 1
-    while pos < total_pages:
-        chunk_len = min(est_pages, total_pages - pos)
-        while True:
-            end = pos + chunk_len
-            fname = f"{slug}__{yy}__part{part_num:02d}_p{pos + 1}-{end}.pdf"
-            out_path = splits_dir / fname
-            sz = _write_page_range(reader, pos, end, out_path)
-            if sz <= hard_cap_bytes or chunk_len == 1:
-                if sz > int(24.0 * 1024 * 1024):
-                    raise RuntimeError(
-                        f"Single page {src_pdf} p.{pos + 1} is {sz / (1024 * 1024):.2f} MB (>24 MB cap)"
-                    )
-                parts.append({
-                    "filename": fname,
-                    "rel_path": f"{splits_dir.name}/{fname}",
-                    "page_start": pos + 1,
-                    "page_end": end,
-                    "page_count": end - pos,
-                    "size_mb": round(sz / (1024 * 1024), 2),
-                })
-                pos = end
-                part_num += 1
-                break
-            out_path.unlink(missing_ok=True)
-            chunk_len = max(1, chunk_len // 2)
+        est_pages = max(1, int(total_pages * (target_mb / max(src_mb, 1.0)) * 0.85))
+        parts: list[dict[str, Any]] = []
+        pos = 0
+        part_num = 1
+        while pos < total_pages:
+            chunk_len = min(est_pages, total_pages - pos)
+            while True:
+                end = pos + chunk_len
+                fname = f"{slug}__{yy}__part{part_num:02d}_p{pos + 1}-{end}.pdf"
+                out_path = splits_dir / fname
+                sz = _write_page_range(work_reader, pos, end, out_path)
+                if sz > hard_cap_bytes and chunk_len == 1:
+                    comp_one = out_path.with_name(f"{out_path.name}.gs.pdf")
+                    if _compress_pdf_with_gs(out_path, comp_one) and comp_one.stat().st_size < sz:
+                        os.replace(comp_one, out_path)
+                        sz = out_path.stat().st_size
+                    else:
+                        comp_one.unlink(missing_ok=True)
+                if sz <= hard_cap_bytes or chunk_len == 1:
+                    if sz > int(24.0 * 1024 * 1024):
+                        raise RuntimeError(
+                            f"Single page {src_pdf} p.{pos + 1} is {sz / (1024 * 1024):.2f} MB (>24 MB cap)"
+                        )
+                    parts.append({
+                        "filename": fname,
+                        "rel_path": f"{splits_dir.name}/{fname}",
+                        "page_start": pos + 1,
+                        "page_end": end,
+                        "page_count": end - pos,
+                        "size_mb": round(sz / (1024 * 1024), 2),
+                    })
+                    pos = end
+                    part_num += 1
+                    break
+                out_path.unlink(missing_ok=True)
+                chunk_len = max(1, chunk_len // 2)
 
-    return parts
+        return parts
+    finally:
+        if tmp_gs_file is not None:
+            tmp_gs_file.unlink(missing_ok=True)
 
 
 def main() -> None:
