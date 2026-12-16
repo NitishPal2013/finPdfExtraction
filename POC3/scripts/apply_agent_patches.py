@@ -154,7 +154,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     if scope == "Consolidated":
         core_seg_hit = any(cue in core_lower for cue in _SEGMENT_REJECT_CUES)
         notes_seg_hit = any(cue in notes_lower for cue in _SEGMENT_REJECT_CUES) and not re.search(
-            r"(are\s+segment-only|segment-only\s+and\s+rejected|only\s+whole-company|company-level)",
+            r"(are\s+segment-only|segment-only\s+and\s+rejected|no\s+segment-only|only\s+whole-company|company-level)",
             meta_lower,
         )
         if (core_seg_hit and "company-level" not in meta_lower) or notes_seg_hit:
