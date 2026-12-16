@@ -102,7 +102,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     """
     Validate a single agent patch record against all POC3 accounting & proof rules.
     Returns `(status, normalized_patch_or_none, reason)`:
-      - status in {"ACCEPTED", "SKIPPED_NULL", "REJECTED", "PDF_MISMATCH"}
+      - status in {"ACCEPTED", "SKIPPED_NULL", "SKIPPED_OVERSIZE", "REJECTED", "PDF_MISMATCH"}
     """
     verdict = str(rec.get("verdict") or "").strip().upper()
     notes = str(rec.get("notes") or "")
@@ -114,6 +114,9 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
 
     if verdict == "CONFIRMED_TRUE_NULL":
         return "SKIPPED_NULL", None, "verified true null"
+
+    if verdict == "SKIPPED_OVERSIZE":
+        return "SKIPPED_OVERSIZE", None, f"{company} ({fy_short}): oversized for agent ({notes[:120]})"
 
     if verdict not in _VALID_ACTIONABLE_VERDICTS:
         return "REJECTED", None, f"unsupported verdict {verdict!r}"
@@ -297,6 +300,7 @@ def main() -> None:
     accepted: list[tuple[str, dict[str, Any]]] = []
     rejected: list[dict[str, Any]] = []
     skipped_null = 0
+    skipped_oversize: list[dict[str, Any]] = []
     pdf_mismatches: dict[tuple[str, str], str] = {}
 
     for src_file, rec in raw_records:
@@ -305,6 +309,17 @@ def main() -> None:
             accepted.append((src_file, norm))
         elif status == "SKIPPED_NULL":
             skipped_null += 1
+        elif status == "SKIPPED_OVERSIZE":
+            skipped_oversize.append({
+                "source_file": src_file,
+                "company": rec.get("company"),
+                "fy_short": rec.get("fy_short"),
+                "pdf_file": rec.get("pdf_file"),
+                "scope": rec.get("scope"),
+                "metric_target": rec.get("metric_target"),
+                "notes": rec.get("notes"),
+                "reason": reason,
+            })
         elif status == "PDF_MISMATCH":
             skipped_null += 1
             pdf_mismatches[(str(rec.get("company") or ""), str(rec.get("fy_short") or ""))] = reason
@@ -350,10 +365,11 @@ def main() -> None:
     accepted = filtered_accepted
 
     print(f"[Agent Patches] Loaded {len(raw_records)} records from {patches_dir}", flush=True)
-    print(f"  ACCEPTED     : {len(accepted)}", flush=True)
-    print(f"  SKIPPED_NULL : {skipped_null}", flush=True)
-    print(f"  REJECTED     : {len(rejected)}", flush=True)
-    print(f"  PDF_MISMATCH : {len(pdf_mismatches)} file(s)", flush=True)
+    print(f"  ACCEPTED         : {len(accepted)}", flush=True)
+    print(f"  SKIPPED_NULL     : {skipped_null}", flush=True)
+    print(f"  SKIPPED_OVERSIZE : {len(skipped_oversize)}", flush=True)
+    print(f"  REJECTED         : {len(rejected)}", flush=True)
+    print(f"  PDF_MISMATCH     : {len(pdf_mismatches)} file(s)", flush=True)
     for src_file, norm in accepted:
         print(
             f"  + [{src_file}] {norm['company']} ({norm['fy_short']}) {norm['scope']:12s} "
@@ -368,6 +384,8 @@ def main() -> None:
         )
     for (c, fy), detail in sorted(pdf_mismatches.items()):
         print(f"  ! PDF_MISMATCH: {detail}", flush=True)
+    for ov in skipped_oversize:
+        print(f"  ~ OVERSIZE [{ov['source_file']}] {ov['company']} ({ov['fy_short']}) {ov['scope']} {ov['metric_target']}: {ov['reason']}", flush=True)
 
     if args.validate_only:
         return
@@ -571,6 +589,7 @@ def main() -> None:
             "raw_records": len(raw_records),
             "accepted": len(accepted),
             "skipped_null": skipped_null,
+            "skipped_oversize": skipped_oversize,
             "rejected": rejected,
             "pdf_mismatches": list(pdf_mismatches.values()),
             "applied_changes": applied_changes,
