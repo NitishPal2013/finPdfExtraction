@@ -23,7 +23,8 @@ Usage:
     --patches-dir "/content/drive/MyDrive/POC3_Private_Cost_Log/agent_patches" \
     --apply \
     --backup-dir "/content/drive/MyDrive/POC3_Private_Cost_Log/backups" \
-    --report-dir "/content/drive/MyDrive/POC3_Private_Cost_Log"
+    --report-dir "/content/drive/MyDrive/POC3_Private_Cost_Log" \
+    --report-name agent_patch_apply_report.json
 """
 from __future__ import annotations
 
@@ -56,7 +57,9 @@ from POC3.core.metrics import METRIC_NAMES
 from POC3.export.excel_export import export_to_excel
 from POC3.export.master_builder import build_company_megasheet, build_global_master_sheets
 
-_VALID_ACTIONABLE_VERDICTS = frozenset({"CONFIRMED_FN", "WRONG_VALUE_FIX", "WRONG_SCOPE_MOVE"})
+_VALID_ACTIONABLE_VERDICTS = frozenset(
+    {"CONFIRMED_FN", "WRONG_VALUE_FIX", "WRONG_SCOPE_MOVE", "CONFIRMED_FALSE_POSITIVE"}
+)
 _GAAP_ADJ_BRIDGE_RE = re.compile(r"\b(gaap|ind[\s-]?as|ifrs|reconcil|transition|schedule[\s-]+ii)\b", re.I)
 _EVA_LABEL_RE = re.compile(r"\b(eva|economic\s+value\s+added)\b", re.I)
 _SEGMENT_REJECT_CUES = (
@@ -102,7 +105,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     """
     Validate a single agent patch record against all POC3 accounting & proof rules.
     Returns `(status, normalized_patch_or_none, reason)`:
-      - status in {"ACCEPTED", "SKIPPED_NULL", "SKIPPED_OVERSIZE", "REJECTED", "PDF_MISMATCH"}
+      - status in {"ACCEPTED", "CONFIRMED_CORRECT", "SKIPPED_NULL", "SKIPPED_OVERSIZE", "REJECTED", "PDF_MISMATCH"}
     """
     verdict = str(rec.get("verdict") or "").strip().upper()
     notes = str(rec.get("notes") or "")
@@ -121,16 +124,62 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     if verdict == "SKIPPED_OVERSIZE":
         return "SKIPPED_OVERSIZE", None, f"{company} ({fy_short}): oversized for agent ({notes[:120]})"
 
+    metric = str(rec.get("metric_target") or "").strip()
+    scope = str(rec.get("scope") or "").strip()
+
+    if verdict == "CONFIRMED_CORRECT":
+        if metric not in METRIC_NAMES:
+            return "REJECTED", None, f"unknown metric_target {metric!r}"
+        if scope not in ("Consolidated", "Standalone"):
+            return "REJECTED", None, f"invalid scope {scope!r}"
+        return "CONFIRMED_CORRECT", None, "verified correct"
+
     if verdict not in _VALID_ACTIONABLE_VERDICTS:
         return "REJECTED", None, f"unsupported verdict {verdict!r}"
 
-    metric = str(rec.get("metric_target") or "").strip()
     if metric not in METRIC_NAMES:
         return "REJECTED", None, f"unknown metric_target {metric!r}"
 
-    scope = str(rec.get("scope") or "").strip()
     if scope not in ("Consolidated", "Standalone"):
         return "REJECTED", None, f"invalid scope {scope!r}"
+
+    if verdict == "CONFIRMED_FALSE_POSITIVE":
+        if len(notes.strip()) < 10:
+            return "REJECTED", None, "CONFIRMED_FALSE_POSITIVE requires explanatory notes (>=10 chars)"
+        pg_fp = rec.get("page_number")
+        normalized_fp = {
+            "company": company,
+            "fy_short": fy_short,
+            "pdf_file": str(rec.get("pdf_file") or ""),
+            "scope": scope,
+            "target_scope": None,
+            "overwrite_target": False,
+            "metric_target": metric,
+            "verdict": verdict,
+            "verified_value": None,
+            "declared_unit": str(rec.get("declared_unit") or "Unstated"),
+            "page_number": pg_fp if isinstance(pg_fp, int) and pg_fp >= 1 else None,
+            "printed_page_number": rec.get("printed_page_number"),
+            "table_or_section": str(rec.get("table_or_section") or "").strip(),
+            "verbatim_source_text": str(rec.get("verbatim_source_text") or "").strip(),
+            "page_verbatim_proof_above": rec.get("page_verbatim_proof_above"),
+            "page_verbatim_proof_below": rec.get("page_verbatim_proof_below"),
+            "scope_conviction_proof": str(rec.get("scope_conviction_proof") or "").strip(),
+            "notes": notes,
+            "pdf_is_standalone_only": bool(rec.get("pdf_is_standalone_only", False)),
+        }
+        return "ACCEPTED", normalized_fp, "ok"
+
+    target_scope = str(rec.get("target_scope") or "").strip()
+    if target_scope:
+        if verdict != "WRONG_SCOPE_MOVE":
+            return "REJECTED", None, f"target_scope is only supported on WRONG_SCOPE_MOVE (got {verdict!r})"
+        if target_scope not in ("Consolidated", "Standalone"):
+            return "REJECTED", None, f"invalid target_scope {target_scope!r}"
+        if target_scope == scope:
+            return "REJECTED", None, f"target_scope matches source scope ({scope!r})"
+
+    effective_scope = target_scope or scope
 
     norm_val = _clean_verified_value(rec.get("verified_value"), metric)
     if not norm_val:
@@ -154,7 +203,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     # Enforce whole-company rule (never accept segment/geography/subsidiary-only figures in Consolidated)
     core_lower = f"{sec}\n{sproof}\n{verb}".lower()
     notes_lower = notes.lower()
-    if scope == "Consolidated":
+    if effective_scope == "Consolidated":
         core_seg_hit = any(cue in core_lower for cue in _SEGMENT_REJECT_CUES)
         notes_seg_hit = any(cue in notes_lower for cue in _SEGMENT_REJECT_CUES) and not re.search(
             r"(are\s+segment-only|segment-only\s+and\s+rejected|no\s+segment-only|only\s+whole-company|company-level)",
@@ -162,14 +211,14 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
         )
         if (core_seg_hit and "company-level" not in meta_lower) or notes_seg_hit:
             return "REJECTED", None, f"segment/sub-business metric rejected for Consolidated ({metric})"
-    if metric == "Pre-sales" and scope == "Consolidated" and (
+    if metric == "Pre-sales" and effective_scope == "Consolidated" and (
         "highest ever in the history of gpl" in f"{verb} {notes}".lower() or "(gpl)" in sec.lower()
     ):
         return "REJECTED", None, f"subsidiary-only (GPL) Pre-sales rejected for {company} Consolidated"
 
     # Enforce CARO scope + CARO 2016 FY16-FY20 guard
     if metric in ("Cash Loss", "Cash Loss Incurrence Status"):
-        if scope == "Consolidated" and any(k in meta_lower for k in ("caro", "clause (xvii)", "auditor")):
+        if effective_scope == "Consolidated" and any(k in meta_lower for k in ("caro", "clause (xvii)", "auditor")):
             return "REJECTED", None, "CARO applies strictly to Standalone, never Consolidated"
         if _extract_fy_short(fy_short) in _CARO_2016_YEARS and "cash loss" not in verb.lower():
             return "REJECTED", None, f"{fy_short} is CARO 2016 without literal 'cash loss' verbatim"
@@ -201,6 +250,8 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
         "fy_short": fy_short,
         "pdf_file": str(rec.get("pdf_file") or ""),
         "scope": scope,
+        "target_scope": target_scope or None,
+        "overwrite_target": bool(rec.get("overwrite_target", False)),
         "metric_target": metric,
         "verdict": verdict,
         "verified_value": norm_val,
@@ -301,7 +352,12 @@ def main() -> None:
     mode.add_argument("--dry-run", action="store_true", help="Simulate applying validated patches without writing")
     mode.add_argument("--apply", action="store_true", help="Back up originals and write patched JSON/XLSX + Megasheets + Masters")
     parser.add_argument("--backup-dir", default=None, help="Directory outside --dir for .tar.gz backups (required with --apply)")
-    parser.add_argument("--report-dir", default=None, help="Optional directory to save agent_patch_apply_report.json")
+    parser.add_argument("--report-dir", default=None, help="Optional directory to save patch apply JSON report")
+    parser.add_argument(
+        "--report-name",
+        default="agent_patch_apply_report.json",
+        help="Report filename inside --report-dir (default: agent_patch_apply_report.json)",
+    )
     args = parser.parse_args()
 
     patches_dir = Path(args.patches_dir).resolve()
@@ -310,8 +366,14 @@ def main() -> None:
 
     t0 = time.time()
     raw_records = _load_patches(patches_dir)
+    standalone_only_pdfs: set[tuple[str, str]] = {
+        (str(rec.get("company") or "").strip(), str(rec.get("fy_short") or "").strip())
+        for _, rec in raw_records
+        if rec.get("pdf_is_standalone_only") is True
+    }
     accepted: list[tuple[str, dict[str, Any]]] = []
     rejected: list[dict[str, Any]] = []
+    confirmed_correct = 0
     skipped_null = 0
     skipped_oversize: list[dict[str, Any]] = []
     pdf_mismatches: dict[tuple[str, str], str] = {}
@@ -320,6 +382,22 @@ def main() -> None:
         status, norm, reason = validate_patch_record(rec)
         if status == "ACCEPTED" and norm is not None:
             accepted.append((src_file, norm))
+        elif status == "CONFIRMED_CORRECT":
+            comp_k = str(rec.get("company") or "").strip()
+            fy_k = str(rec.get("fy_short") or "").strip()
+            rec_scope = str(rec.get("scope") or "").strip()
+            if rec_scope == "Consolidated" and (comp_k, fy_k) in standalone_only_pdfs:
+                rejected.append({
+                    "source_file": src_file,
+                    "company": rec.get("company"),
+                    "fy_short": rec.get("fy_short"),
+                    "scope": rec.get("scope"),
+                    "metric_target": rec.get("metric_target"),
+                    "verified_value": rec.get("verified_value"),
+                    "reason": "contradiction: Consolidated CONFIRMED_CORRECT on pdf_is_standalone_only=True PDF",
+                })
+            else:
+                confirmed_correct += 1
         elif status == "SKIPPED_NULL":
             skipped_null += 1
         elif status == "SKIPPED_OVERSIZE":
@@ -349,14 +427,19 @@ def main() -> None:
 
     # Cross-record scale check: reject generic "Operating Profit" EBIT if accepted EBITDA in same scope equals EBIT * 10/100/1 (Lakhs<->Millions/Crores duplicate)
     ebitda_by_key: dict[tuple[str, str, str], str] = {
-        (norm["company"], norm["fy_short"], norm["scope"]): norm["verified_value"]
+        (norm["company"], norm["fy_short"], norm["target_scope"] or norm["scope"]): norm["verified_value"]
         for _, norm in accepted
-        if norm["metric_target"] == "EBITDA"
+        if norm["metric_target"] == "EBITDA" and norm["verified_value"] is not None
     }
     filtered_accepted: list[tuple[str, dict[str, Any]]] = []
     for src_file, norm in accepted:
-        if norm["metric_target"] == "EBIT" and not re.search(r"\b(ebit|pbit|after\s+depreciation)\b", norm["verbatim_source_text"], re.I):
-            eb_v = ebitda_by_key.get((norm["company"], norm["fy_short"], norm["scope"]))
+        eff_scope = norm["target_scope"] or norm["scope"]
+        if (
+            norm["metric_target"] == "EBIT"
+            and norm["verified_value"] is not None
+            and not re.search(r"\b(ebit|pbit|after\s+depreciation)\b", norm["verbatim_source_text"], re.I)
+        ):
+            eb_v = ebitda_by_key.get((norm["company"], norm["fy_short"], eff_scope))
             if eb_v is not None:
                 from POC3.core.cleanup import _parse_num
                 n_ebit, n_ebitda = _parse_num(norm["verified_value"]), _parse_num(eb_v)
@@ -368,7 +451,7 @@ def main() -> None:
                         "source_file": src_file,
                         "company": norm["company"],
                         "fy_short": norm["fy_short"],
-                        "scope": norm["scope"],
+                        "scope": eff_scope,
                         "metric_target": norm["metric_target"],
                         "verified_value": norm["verified_value"],
                         "reason": f"Operating Profit EBIT ({norm['verified_value']}) duplicates scaled EBITDA ({eb_v})",
@@ -379,16 +462,30 @@ def main() -> None:
 
     print(f"[Agent Patches] Loaded {len(raw_records)} records from {patches_dir}", flush=True)
     print(f"  ACCEPTED         : {len(accepted)}", flush=True)
+    print(f"  CONFIRMED_CORRECT: {confirmed_correct}", flush=True)
     print(f"  SKIPPED_NULL     : {skipped_null}", flush=True)
     print(f"  SKIPPED_OVERSIZE : {len(skipped_oversize)}", flush=True)
     print(f"  REJECTED         : {len(rejected)}", flush=True)
     print(f"  PDF_MISMATCH     : {len(pdf_mismatches)} file(s)", flush=True)
     for src_file, norm in accepted:
-        print(
-            f"  + [{src_file}] {norm['company']} ({norm['fy_short']}) {norm['scope']:12s} "
-            f"{norm['metric_target']:28s} -> {norm['verified_value']!r} (p.{norm['page_number']})",
-            flush=True,
-        )
+        if norm["verdict"] == "CONFIRMED_FALSE_POSITIVE":
+            print(
+                f"  x [{src_file}] {norm['company']} ({norm['fy_short']}) {norm['scope']:12s} "
+                f"{norm['metric_target']:28s} -> CLEAR FP ({norm['notes'][:60]})",
+                flush=True,
+            )
+        elif norm.get("target_scope"):
+            print(
+                f"  > [{src_file}] {norm['company']} ({norm['fy_short']}) {norm['scope']}->{norm['target_scope']} "
+                f"{norm['metric_target']:28s} -> {norm['verified_value']!r} (p.{norm['page_number']})",
+                flush=True,
+            )
+        else:
+            print(
+                f"  + [{src_file}] {norm['company']} ({norm['fy_short']}) {norm['scope']:12s} "
+                f"{norm['metric_target']:28s} -> {norm['verified_value']!r} (p.{norm['page_number']})",
+                flush=True,
+            )
     for rej in rejected:
         print(
             f"  - REJECTED [{rej['source_file']}] {rej['company']} ({rej['fy_short']}) "
@@ -443,11 +540,107 @@ def main() -> None:
         harvested = raw.setdefault("harvested_candidates", {})
         file_dirty = False
 
-        patched_slots: set[tuple[str, str]] = {(norm["scope"], norm["metric_target"]) for _, norm in plist}
+        agent_cleared_slots: set[tuple[str, str]] = set()
+        agent_written_slots: set[tuple[str, str]] = set()
+        patched_slots: set[tuple[str, str]] = {
+            ((norm.get("target_scope") or norm["scope"]), norm["metric_target"])
+            for _, norm in plist
+        }
         for src_file, norm in plist:
             mname = norm["metric_target"]
             scope = norm["scope"]
+            target_scope = norm.get("target_scope")
             target_item = cons_map.get(mname) if scope == "Consolidated" else std_map.get(mname)
+
+            if norm["verdict"] == "CONFIRMED_FALSE_POSITIVE":
+                agent_cleared_slots.add((scope, mname))
+                if target_item is not None and target_item.get("final_value") is not None:
+                    old_val = target_item.get("final_value")
+                    target_item["final_value"] = None
+                    target_item["winning_candidate"] = None
+                    target_item["final_forensic_summary"] = (
+                        f"Cleared by {src_file} (CONFIRMED_FALSE_POSITIVE): {norm['notes']}"
+                    )
+                    target_item.setdefault("rejection_audit_log", []).append(
+                        f"[CLEARED AGENT FP ({src_file})]: {norm['notes'][:200]}"
+                    )
+                    file_dirty = True
+                    applied_changes.append({
+                        "source_file": src_file,
+                        "company": norm["company"],
+                        "fy_short": norm["fy_short"],
+                        "scope": scope,
+                        "metric_target": mname,
+                        "before": old_val,
+                        "after": None,
+                        "page_number": norm.get("page_number"),
+                    })
+                continue
+
+            if norm["verdict"] == "WRONG_SCOPE_MOVE" and target_scope:
+                agent_cleared_slots.add((scope, mname))
+                if target_item is not None and target_item.get("final_value") is not None:
+                    src_old = target_item.get("final_value")
+                    target_item["final_value"] = None
+                    target_item["winning_candidate"] = None
+                    target_item["final_forensic_summary"] = (
+                        f"Cleared by {src_file} (WRONG_SCOPE_MOVE): Moved from {scope} to {target_scope}. {norm['notes']}"
+                    )
+                    target_item.setdefault("rejection_audit_log", []).append(
+                        f"[CLEARED WRONG_SCOPE_MOVE ({src_file})]: Moved from {scope} to {target_scope}."
+                    )
+                    file_dirty = True
+                    applied_changes.append({
+                        "source_file": src_file,
+                        "company": norm["company"],
+                        "fy_short": norm["fy_short"],
+                        "scope": scope,
+                        "metric_target": mname,
+                        "before": src_old,
+                        "after": None,
+                        "page_number": norm["page_number"],
+                    })
+
+                dest_item = cons_map.get(mname) if target_scope == "Consolidated" else std_map.get(mname)
+                if dest_item is not None and (dest_item.get("final_value") is None or norm.get("overwrite_target")):
+                    dest_old = dest_item.get("final_value")
+                    cand_obj = {
+                        "metric_target": mname,
+                        "forensic_reasoning_log": f"Verified visually by {src_file}: {norm['notes']}",
+                        "entity_context": target_scope,
+                        "scope_conviction_proof": norm["scope_conviction_proof"],
+                        "source_type": "AGENT_VISUAL_VERIFICATION",
+                        "verbatim_source_text": norm["verbatim_source_text"],
+                        "declared_unit": norm["declared_unit"],
+                        "current_year_value": norm["verified_value"],
+                        "page_number": norm["page_number"],
+                        "printed_page_number": str(norm["printed_page_number"]) if norm["printed_page_number"] is not None else None,
+                        "page_verbatim_proof_above": norm["page_verbatim_proof_above"],
+                        "page_verbatim_proof_below": norm["page_verbatim_proof_below"],
+                        "absolute_page_confirmation": True,
+                        "table_or_section": norm["table_or_section"],
+                        "company_definition_quote": None,
+                    }
+                    dest_item["final_value"] = norm["verified_value"]
+                    dest_item["winning_candidate"] = cand_obj
+                    dest_item.setdefault("rejection_audit_log", []).append(
+                        f"[APPLIED WRONG_SCOPE_MOVE ({src_file})]: Moved from {scope} to {target_scope} val={norm['verified_value']!r} p.{norm['page_number']}."
+                    )
+                    harvested.setdefault(mname, []).append(cand_obj)
+                    agent_written_slots.add((target_scope, mname))
+                    file_dirty = True
+                    applied_changes.append({
+                        "source_file": src_file,
+                        "company": norm["company"],
+                        "fy_short": norm["fy_short"],
+                        "scope": target_scope,
+                        "metric_target": mname,
+                        "before": dest_old,
+                        "after": norm["verified_value"],
+                        "page_number": norm["page_number"],
+                    })
+                continue
+
             if target_item is None:
                 continue
             old_val = target_item.get("final_value")
@@ -478,6 +671,7 @@ def main() -> None:
             logs = target_item.setdefault("rejection_audit_log", [])
             logs.append(f"[APPLIED AGENT PATCH ({src_file})]: {norm['verdict']} val={norm['verified_value']!r} p.{norm['page_number']}.")
             harvested.setdefault(mname, []).append(cand_obj)
+            agent_written_slots.add((scope, mname))
             file_dirty = True
             applied_changes.append({
                 "source_file": src_file,
@@ -490,7 +684,7 @@ def main() -> None:
                 "page_number": norm["page_number"],
             })
 
-            # On WRONG_SCOPE_MOVE, clear the opposite scope if it still holds the misplaced equivalent value
+            # On legacy WRONG_SCOPE_MOVE (no target_scope), clear the opposite scope if it holds an equivalent value
             if (
                 norm["verdict"] == "WRONG_SCOPE_MOVE"
                 and (opp_scope, mname) not in patched_slots
@@ -505,6 +699,7 @@ def main() -> None:
                     opp_item.setdefault("rejection_audit_log", []).append(
                         f"[CLEARED OPPOSITE SCOPE ({src_file})]: Value {opp_old!r} belonged to {scope}, moved via WRONG_SCOPE_MOVE."
                     )
+                    agent_cleared_slots.add((opp_scope, mname))
                     applied_changes.append({
                         "source_file": src_file,
                         "company": norm["company"],
@@ -518,6 +713,27 @@ def main() -> None:
 
         if file_dirty:
             cleaned, cleanup_ch, _ = apply_pure_json_cleanup(raw, stem=jf.stem)
+            protected_clears = agent_cleared_slots - agent_written_slots
+            if protected_clears:
+                c_cons = cleaned.get("finalized_consolidated_metrics", [])
+                c_std = cleaned.get("finalized_standalone_metrics", [])
+                c_cons_map = {m["metric_target"]: m for m in c_cons}
+                c_std_map = {m["metric_target"]: m for m in c_std}
+                for cl_scope, cl_mname in protected_clears:
+                    cl_item = c_cons_map.get(cl_mname) if cl_scope == "Consolidated" else c_std_map.get(cl_mname)
+                    if cl_item is not None and cl_item.get("final_value") is not None:
+                        cl_item["final_value"] = None
+                        cl_item["winning_candidate"] = None
+                        cl_item.setdefault("rejection_audit_log", []).append(
+                            "[RE-CLEARED POST-CLEANUP]: Blocked Fix 2 resurrection of agent-cleared slot."
+                        )
+                if isinstance(cleaned.get("totals"), dict):
+                    cleaned["totals"]["metrics_found_cons"] = sum(
+                        1 for m in c_cons if m.get("final_value") is not None
+                    )
+                    cleaned["totals"]["metrics_found_std"] = sum(
+                        1 for m in c_std if m.get("final_value") is not None
+                    )
             modified_jsons.append((jf, cleaned))
 
     print(f"Prepared {len(applied_changes)} slot patch(es) across {len(modified_jsons)} JSON file(s).", flush=True)
@@ -601,6 +817,7 @@ def main() -> None:
             "mode": "apply" if args.apply else "dry-run",
             "raw_records": len(raw_records),
             "accepted": len(accepted),
+            "confirmed_correct": confirmed_correct,
             "skipped_null": skipped_null,
             "skipped_oversize": skipped_oversize,
             "rejected": rejected,
@@ -608,7 +825,7 @@ def main() -> None:
             "applied_changes": applied_changes,
             "elapsed_seconds": round(time.time() - t0, 2),
         }
-        _write_json_atomic(report_dir / "agent_patch_apply_report.json", rep)
+        _write_json_atomic(report_dir / args.report_name, rep)
 
 
 if __name__ == "__main__":
