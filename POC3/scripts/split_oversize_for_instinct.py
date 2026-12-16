@@ -63,11 +63,12 @@ def _compress_pdf_with_gs(src: Path, dst: Path, preset: str = "/ebook") -> bool:
 
 def _try_reuse_existing(
     splits_dir: Path, slug: str, yy: str, total_pages: int, max_bytes: int
-) -> list[dict[str, Any]] | None:
+) -> tuple[list[dict[str, Any]], list[int]] | None:
     existing = sorted(splits_dir.glob(f"{slug}__{yy}__part*.pdf"))
     if not existing:
         return None
     parts: list[dict[str, Any]] = []
+    omitted: list[int] = []
     expected_start = 1
     for p in existing:
         m = re.search(r"__part\d+_p(\d+)-(\d+)\.pdf$", p.name)
@@ -75,8 +76,13 @@ def _try_reuse_existing(
             return None
         s_pg, e_pg = int(m.group(1)), int(m.group(2))
         sz = p.stat().st_size
-        if s_pg != expected_start or sz == 0 or sz > max_bytes:
+        if s_pg < expected_start or sz == 0 or sz > max_bytes:
             return None
+        if s_pg > expected_start:
+            # Small gap only valid for compressed single-page poster omissions (<= 5 pages)
+            if s_pg - expected_start > 5:
+                return None
+            omitted.extend(range(expected_start, s_pg))
         parts.append({
             "filename": p.name,
             "rel_path": f"{splits_dir.name}/{p.name}",
@@ -86,7 +92,9 @@ def _try_reuse_existing(
             "size_mb": round(sz / (1024 * 1024), 2),
         })
         expected_start = e_pg + 1
-    return parts if expected_start == total_pages + 1 else None
+    if expected_start == total_pages + 1:
+        return parts, omitted
+    return None
 
 
 def split_single_pdf(
@@ -111,61 +119,104 @@ def split_single_pdf(
 
     reused = _try_reuse_existing(splits_dir, slug, yy, total_pages, max_part_bytes)
     if reused is not None:
-        return reused, []
+        return reused
 
     for old in splits_dir.glob(f"{slug}__{yy}__part*.pdf"):
         old.unlink()
 
     hard_cap_bytes = int(hard_cap_mb * 1024 * 1024)
-    est_pages = max(1, int(total_pages * (target_mb / max(src_mb, 1.0)) * 0.85))
-
-    parts: list[dict[str, Any]] = []
-    omitted_pages: list[int] = []
-    pos = 0
-    part_num = 1
-    while pos < total_pages:
-        chunk_len = min(est_pages, total_pages - pos)
-        while True:
-            end = pos + chunk_len
-            fname = f"{slug}__{yy}__part{part_num:02d}_p{pos + 1}-{end}.pdf"
-            out_path = splits_dir / fname
-            sz = _write_page_range(orig_reader, pos, end, out_path)
-            if sz > hard_cap_bytes and chunk_len == 1:
-                for preset in ("/ebook", "/screen"):
-                    comp_one = out_path.with_name(f"{out_path.name}.gs.pdf")
-                    if _compress_pdf_with_gs(out_path, comp_one, preset=preset) and comp_one.stat().st_size < sz:
-                        os.replace(comp_one, out_path)
-                        sz = out_path.stat().st_size
-                    else:
-                        comp_one.unlink(missing_ok=True)
-                    if sz <= hard_cap_bytes:
-                        break
-                if sz > max_part_bytes:
+    work_reader = orig_reader
+    tmp_gs_file: Path | None = None
+    used_whole_gs = False
+    try:
+        est_pages = max(1, int(total_pages * (target_mb / max(src_mb, 1.0)) * 0.85))
+        parts: list[dict[str, Any]] = []
+        omitted_pages: list[int] = []
+        pos = 0
+        part_num = 1
+        while pos < total_pages:
+            chunk_len = min(est_pages, total_pages - pos)
+            while True:
+                end = pos + chunk_len
+                fname = f"{slug}__{yy}__part{part_num:02d}_p{pos + 1}-{end}.pdf"
+                out_path = splits_dir / fname
+                sz = _write_page_range(work_reader, pos, end, out_path)
+                # Shared-font/XObject PDF trap (e.g., Grasim FY23): shrinking page count barely shrinks bytes.
+                # Fall back to one whole-file Ghostscript pass instead of writing 400 1-page splits.
+                if (
+                    not used_whole_gs
+                    and sz > hard_cap_bytes
+                    and chunk_len <= 8
+                    and total_pages >= 40
+                    and src_mb <= 50.0
+                ):
                     out_path.unlink(missing_ok=True)
-                    omitted_pages.append(pos + 1)
-                    print(
-                        f"  [OMITTED_OVERSIZE_PAGE] {company} ({fy_short}) p.{pos + 1} "
-                        f"still {sz / (1024 * 1024):.2f} MB after /screen compression; omitted.",
-                        flush=True,
-                    )
+                    tmp_gs_file = Path(tempfile.gettempdir()) / f"{slug}__{yy}_gs.pdf"
+                    if _compress_pdf_with_gs(src_pdf, tmp_gs_file, preset="/ebook"):
+                        gs_reader = PdfReader(str(tmp_gs_file))
+                        if len(gs_reader.pages) == total_pages:
+                            used_whole_gs = True
+                            work_reader = gs_reader
+                            for old in splits_dir.glob(f"{slug}__{yy}__part*.pdf"):
+                                old.unlink()
+                            gs_sz = tmp_gs_file.stat().st_size
+                            if gs_sz <= hard_cap_bytes:
+                                whole_name = f"{slug}__{yy}__part01_p1-{total_pages}.pdf"
+                                shutil.copy2(tmp_gs_file, splits_dir / whole_name)
+                                return [{
+                                    "filename": whole_name,
+                                    "rel_path": f"{splits_dir.name}/{whole_name}",
+                                    "page_start": 1,
+                                    "page_end": total_pages,
+                                    "page_count": total_pages,
+                                    "size_mb": round(gs_sz / (1024 * 1024), 2),
+                                }], []
+                            est_pages = max(1, int(total_pages * (target_mb / max(gs_sz / (1024 * 1024), 1.0)) * 0.85))
+                            parts = []
+                            omitted_pages = []
+                            pos = 0
+                            part_num = 1
+                            chunk_len = min(est_pages, total_pages)
+                            continue
+                if sz > hard_cap_bytes and chunk_len == 1:
+                    for preset in ("/ebook", "/screen"):
+                        comp_one = out_path.with_name(f"{out_path.name}.gs.pdf")
+                        if _compress_pdf_with_gs(out_path, comp_one, preset=preset) and comp_one.stat().st_size < sz:
+                            os.replace(comp_one, out_path)
+                            sz = out_path.stat().st_size
+                        else:
+                            comp_one.unlink(missing_ok=True)
+                        if sz <= hard_cap_bytes:
+                            break
+                    if sz > max_part_bytes:
+                        out_path.unlink(missing_ok=True)
+                        omitted_pages.append(pos + 1)
+                        print(
+                            f"  [OMITTED_OVERSIZE_PAGE] {company} ({fy_short}) p.{pos + 1} "
+                            f"still {sz / (1024 * 1024):.2f} MB after /screen compression; omitted.",
+                            flush=True,
+                        )
+                        pos = end
+                        break
+                if sz <= hard_cap_bytes or (chunk_len == 1 and sz <= max_part_bytes):
+                    parts.append({
+                        "filename": fname,
+                        "rel_path": f"{splits_dir.name}/{fname}",
+                        "page_start": pos + 1,
+                        "page_end": end,
+                        "page_count": end - pos,
+                        "size_mb": round(sz / (1024 * 1024), 2),
+                    })
                     pos = end
+                    part_num += 1
                     break
-            if sz <= hard_cap_bytes or (chunk_len == 1 and sz <= max_part_bytes):
-                parts.append({
-                    "filename": fname,
-                    "rel_path": f"{splits_dir.name}/{fname}",
-                    "page_start": pos + 1,
-                    "page_end": end,
-                    "page_count": end - pos,
-                    "size_mb": round(sz / (1024 * 1024), 2),
-                })
-                pos = end
-                part_num += 1
-                break
-            out_path.unlink(missing_ok=True)
-            chunk_len = max(1, chunk_len // 2)
+                out_path.unlink(missing_ok=True)
+                chunk_len = max(1, chunk_len // 2)
 
-    return parts, omitted_pages
+        return parts, omitted_pages
+    finally:
+        if tmp_gs_file is not None:
+            tmp_gs_file.unlink(missing_ok=True)
 
 
 def main() -> None:
