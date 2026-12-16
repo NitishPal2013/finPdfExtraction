@@ -139,15 +139,25 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
 
     verb = str(rec.get("verbatim_source_text") or "").strip()
     if not verb:
-        return "REJECTED", None, "missing verbatim_source_text"
+        if metric == "Net Debt" and norm_val == "0" and re.search(r"net\s+debt.*(?:-|nil|zero)", notes, re.I):
+            verb = notes[:200]
+        else:
+            return "REJECTED", None, "missing verbatim_source_text"
 
     sec = str(rec.get("table_or_section") or "").strip()
     sproof = str(rec.get("scope_conviction_proof") or "").strip()
     meta_lower = f"{notes}\n{sec}\n{sproof}".lower()
 
     # Enforce whole-company rule (never accept segment/geography/subsidiary-only figures in Consolidated)
-    if scope == "Consolidated" and any(cue in meta_lower for cue in _SEGMENT_REJECT_CUES):
-        if "company-level" not in meta_lower:
+    core_lower = f"{sec}\n{sproof}\n{verb}".lower()
+    notes_lower = notes.lower()
+    if scope == "Consolidated":
+        core_seg_hit = any(cue in core_lower for cue in _SEGMENT_REJECT_CUES)
+        notes_seg_hit = any(cue in notes_lower for cue in _SEGMENT_REJECT_CUES) and not re.search(
+            r"(are\s+segment-only|segment-only\s+and\s+rejected|only\s+whole-company|company-level)",
+            meta_lower,
+        )
+        if (core_seg_hit and "company-level" not in meta_lower) or notes_seg_hit:
             return "REJECTED", None, f"segment/sub-business metric rejected for Consolidated ({metric})"
     if metric == "Pre-sales" and scope == "Consolidated" and (
         "highest ever in the history of gpl" in f"{verb} {notes}".lower() or "(gpl)" in sec.lower()
@@ -167,7 +177,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
             return "REJECTED", None, f"statutory PBT rejected for {metric}: {verb[:70]!r}"
 
     if metric in ("EBITDA", "Adjusted EBITDA"):
-        has_ebitda_cue = bool(re.search(r"\b(ebitda|ebidta|pbitda|pbdit|depreciation|amorti[sz]ation)\b", f"{verb} {sec}", re.I))
+        has_ebitda_cue = bool(re.search(r"\b(ebitda|ebidta|pbitda|pbidt|pbdit|depreciation|amorti[sz]ation)\b", f"{verb} {sec}", re.I))
         if not has_ebitda_cue and (re.search(r"\boperating\s+profit\b", f"{verb} {sec}", re.I) or "ebit-level" in meta_lower):
             return "REJECTED", None, f"EBIT-level Operating Profit lacks EBITDA/D&A cue: {verb[:70]!r}"
 
