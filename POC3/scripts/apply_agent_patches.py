@@ -775,11 +775,13 @@ def main() -> None:
         tar_path = _build_backup_tar(backup_dir, root_dir, files_to_backup)
         print(f"Backup written: {tar_path} ({tar_path.stat().st_size:,} bytes)", flush=True)
 
-        for jf, cleaned in modified_jsons:
+        for idx_j, (jf, cleaned) in enumerate(modified_jsons, start=1):
             _write_json_atomic(jf, cleaned)
             _rebuild_tier1_xlsx_atomic(cleaned, jf.with_suffix(".xlsx"))
+            if idx_j % 25 == 0 or idx_j == len(modified_jsons):
+                print(f"[Apply Progress] Tier 1 JSON+XLSX: {idx_j}/{len(modified_jsons)}", flush=True)
 
-        for comp in dirty_companies:
+        for idx_c, comp in enumerate(dirty_companies, start=1):
             comp_entries = []
             for xp in sorted((root_dir / comp).glob("*_POC3.xlsx")):
                 m = re.match(r"^(\d+)_POC3$", xp.stem)
@@ -787,6 +789,8 @@ def main() -> None:
                 comp_entries.append((fy_s, xp))
             if comp_entries:
                 build_company_megasheet(comp, comp_entries, root_dir / comp / f"{comp}_Megasheet.xlsx")
+            if idx_c % 10 == 0 or idx_c == len(dirty_companies):
+                print(f"[Apply Progress] Tier 2 Megasheets: {idx_c}/{len(dirty_companies)}", flush=True)
 
         all_global = []
         for sub in sorted(root_dir.iterdir()):
@@ -796,6 +800,7 @@ def main() -> None:
                 m = re.match(r"^(\d+)_POC3$", xp.stem)
                 fy_s = f"FY{m.group(1)[-2:]}" if m else xp.stem
                 all_global.append((sub.name, fy_s, xp))
+        print(f"[Apply Progress] Rebuilding Tier 3 Global Masters ({len(all_global)} PDFs)...", flush=True)
         c_p, s_p = build_global_master_sheets(all_global, root_dir)
         print(f"Rebuilt {len(dirty_companies)} Megasheet(s) & Global Masters ({len(all_global)} PDFs): {c_p.name}, {s_p.name}", flush=True)
 
