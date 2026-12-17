@@ -145,6 +145,22 @@ def test_validate_non_null_verdicts() -> None:
     })
     assert st == "ACCEPTED" and norm is not None and norm["is_pdf_mismatch"] is True, (st, reason)
 
+    # Short-key aliases (verb/sec/proof from batch 36)
+    st, norm, reason = validate_patch_record({
+        "company": "Graphite India Ltd",
+        "fy_short": "FY14",
+        "scope": "Consolidated",
+        "metric_target": "EBITDA",
+        "verdict": "WRONG_VALUE_FIX",
+        "verified_value": "294.77",
+        "page_number": 16,
+        "sec": "Directors' Report - Financial Results",
+        "verb": "Profit before providing Finance Costs, Depreciation and Tax 294.77",
+        "proof": "Consolidated columns.",
+        "notes": "Replaced post-interest PBDT with true EBITDA.",
+    })
+    assert st == "ACCEPTED" and norm is not None and norm["table_or_section"] == "Directors' Report - Financial Results", (st, reason)
+
     st, norm, reason = validate_patch_record({
         "company": "Campus Activewear Ltd",
         "fy_short": "FY25",

@@ -149,7 +149,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
         return "REJECTED", None, f"invalid scope {scope!r}"
 
     if verdict == "CONFIRMED_FALSE_POSITIVE":
-        sproof_fp = str(rec.get("scope_conviction_proof") or "").strip()
+        sproof_fp = str(rec.get("scope_conviction_proof") or rec.get("proof") or "").strip()
         fp_reason = notes.strip() or sproof_fp
         if len(fp_reason) < 10:
             return "REJECTED", None, "CONFIRMED_FALSE_POSITIVE requires explanatory notes (>=10 chars)"
@@ -167,8 +167,8 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
             "declared_unit": str(rec.get("declared_unit") or "Unstated"),
             "page_number": pg_fp if isinstance(pg_fp, int) and pg_fp >= 1 else None,
             "printed_page_number": rec.get("printed_page_number"),
-            "table_or_section": str(rec.get("table_or_section") or "").strip(),
-            "verbatim_source_text": str(rec.get("verbatim_source_text") or "").strip(),
+            "table_or_section": str(rec.get("table_or_section") or rec.get("sec") or "").strip(),
+            "verbatim_source_text": str(rec.get("verbatim_source_text") or rec.get("verb") or "").strip(),
             "page_verbatim_proof_above": rec.get("page_verbatim_proof_above"),
             "page_verbatim_proof_below": rec.get("page_verbatim_proof_below"),
             "scope_conviction_proof": sproof_fp,
@@ -197,15 +197,15 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     if not isinstance(pg, int) or pg < 1:
         return "REJECTED", None, f"invalid page_number {pg!r}"
 
-    verb = str(rec.get("verbatim_source_text") or "").strip()
+    verb = str(rec.get("verbatim_source_text") or rec.get("verb") or "").strip()
     if not verb:
         if metric == "Net Debt" and norm_val == "0" and re.search(r"net\s+debt.*(?:-|nil|zero)", notes, re.I):
             verb = notes[:200]
         else:
             return "REJECTED", None, "missing verbatim_source_text"
 
-    sec = str(rec.get("table_or_section") or "").strip()
-    sproof = str(rec.get("scope_conviction_proof") or "").strip()
+    sec = str(rec.get("table_or_section") or rec.get("sec") or "").strip()
+    sproof = str(rec.get("scope_conviction_proof") or rec.get("proof") or "").strip()
     meta_lower = f"{notes}\n{sec}\n{sproof}".lower()
 
     # Enforce whole-company rule (never accept segment/geography/subsidiary-only figures in Consolidated)
