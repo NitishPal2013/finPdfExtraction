@@ -123,6 +123,28 @@ def test_validate_non_null_verdicts() -> None:
     })
     assert st == "ACCEPTED" and norm is not None and norm["verified_value"] is None, (st, reason)
 
+    # scope_conviction_proof fallback + PDF_MISMATCH clearing under CONFIRMED_FALSE_POSITIVE
+    st, norm, reason = validate_patch_record({
+        "company": "Anupam Rasayan India Ltd",
+        "fy_short": "FY22",
+        "scope": "Standalone",
+        "metric_target": "EBIT Margin",
+        "verdict": "CONFIRMED_FALSE_POSITIVE",
+        "notes": "",
+        "scope_conviction_proof": "Operating Profit Margin 29% is PBDIT margin over Total Income, not EBIT.",
+    })
+    assert st == "ACCEPTED" and norm is not None and "PBDIT margin" in norm["notes"], (st, reason)
+
+    st, norm, reason = validate_patch_record({
+        "company": "Affle (India) Ltd",
+        "fy_short": "FY24",
+        "scope": "Consolidated",
+        "metric_target": "EBIT",
+        "verdict": "CONFIRMED_FALSE_POSITIVE",
+        "notes": "PDF_MISMATCH: actual report is BASF India Ltd FY24.",
+    })
+    assert st == "ACCEPTED" and norm is not None and norm["is_pdf_mismatch"] is True, (st, reason)
+
     st, norm, reason = validate_patch_record({
         "company": "Campus Activewear Ltd",
         "fy_short": "FY25",

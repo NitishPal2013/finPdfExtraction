@@ -60,7 +60,11 @@ from POC3.export.master_builder import build_company_megasheet, build_global_mas
 _VALID_ACTIONABLE_VERDICTS = frozenset(
     {"CONFIRMED_FN", "WRONG_VALUE_FIX", "WRONG_SCOPE_MOVE", "CONFIRMED_FALSE_POSITIVE"}
 )
-_GAAP_ADJ_BRIDGE_RE = re.compile(r"\b(gaap|ind[\s-]?as|ifrs|reconcil|transition|schedule[\s-]+ii)\b", re.I)
+_GAAP_ADJ_BRIDGE_RE = re.compile(
+    r"\b(gaap|ind[\s-]?as|ifrs|reconcil|transition|schedule[\s-]+ii|"
+    r"accounting\s+standard|accounting\s+polic|restatement)\b",
+    re.I,
+)
 _EVA_LABEL_RE = re.compile(r"\b(eva|economic\s+value\s+added)\b", re.I)
 _SEGMENT_REJECT_CUES = (
     "segment metric",
@@ -112,10 +116,11 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     company = str(rec.get("company") or "")
     fy_short = str(rec.get("fy_short") or "")
 
-    if (
+    is_pdf_mismatch = bool(
         not re.search(r"\b(?:no|not(?:\s+a)?)\s+(?:pdf_mismatch|file\s+mismatch)\b", notes, re.I)
         and re.search(r"(?:pdf_mismatch|file\s+mismatch|data\s+integrity\s+flag)", notes, re.I)
-    ):
+    )
+    if is_pdf_mismatch and verdict != "CONFIRMED_FALSE_POSITIVE":
         return "PDF_MISMATCH", None, f"{company} ({fy_short}): {notes[:160]}"
 
     if verdict == "CONFIRMED_TRUE_NULL":
@@ -144,7 +149,9 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
         return "REJECTED", None, f"invalid scope {scope!r}"
 
     if verdict == "CONFIRMED_FALSE_POSITIVE":
-        if len(notes.strip()) < 10:
+        sproof_fp = str(rec.get("scope_conviction_proof") or "").strip()
+        fp_reason = notes.strip() or sproof_fp
+        if len(fp_reason) < 10:
             return "REJECTED", None, "CONFIRMED_FALSE_POSITIVE requires explanatory notes (>=10 chars)"
         pg_fp = rec.get("page_number")
         normalized_fp = {
@@ -164,9 +171,10 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
             "verbatim_source_text": str(rec.get("verbatim_source_text") or "").strip(),
             "page_verbatim_proof_above": rec.get("page_verbatim_proof_above"),
             "page_verbatim_proof_below": rec.get("page_verbatim_proof_below"),
-            "scope_conviction_proof": str(rec.get("scope_conviction_proof") or "").strip(),
-            "notes": notes,
+            "scope_conviction_proof": sproof_fp,
+            "notes": fp_reason,
             "pdf_is_standalone_only": bool(rec.get("pdf_is_standalone_only", False)),
+            "is_pdf_mismatch": is_pdf_mismatch,
         }
         return "ACCEPTED", normalized_fp, "ok"
 
@@ -239,7 +247,7 @@ def validate_patch_record(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     if metric == "Cash Earnings" and _PER_SHARE_RE.search(f"{verb} {sec}"):
         return "REJECTED", None, f"per-share Cash EPS rejected for aggregate Cash Earnings: {verb[:70]!r}"
 
-    if metric == "GAAP One-time Adjustment" and not _GAAP_ADJ_BRIDGE_RE.search(f"{verb} {sec}"):
+    if metric == "GAAP One-time Adjustment" and not _GAAP_ADJ_BRIDGE_RE.search(f"{verb} {sec} {notes}"):
         return "REJECTED", None, f"routine P&L exceptional/tax line lacks GAAP/Ind AS reconciliation bridge: {verb[:70]!r}"
 
     if metric == "EVA" and not _EVA_LABEL_RE.search(f"{verb} {sec}"):
@@ -382,6 +390,10 @@ def main() -> None:
         status, norm, reason = validate_patch_record(rec)
         if status == "ACCEPTED" and norm is not None:
             accepted.append((src_file, norm))
+            if norm.get("is_pdf_mismatch"):
+                pdf_mismatches[(norm["company"], norm["fy_short"])] = (
+                    f"{norm['company']} ({norm['fy_short']}): {norm['notes'][:160]}"
+                )
         elif status == "CONFIRMED_CORRECT":
             comp_k = str(rec.get("company") or "").strip()
             fy_k = str(rec.get("fy_short") or "").strip()
